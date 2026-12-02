@@ -20,7 +20,7 @@ from google.genai import types
 from src.config import PROJECT_ROOT, load_config
 from src.gemini_advisor import MASTER_PROMPT_PATH, load_master_prompt
 from src.prediction_ledger import DEFAULT_LEDGER_PATH, _load_rows, backfill_ledger
-from src.wecom_notifier import send_wecom_markdown
+from src.wecom_notifier import notify_all
 from src.weekly_evolution import CURRENT_THRESHOLDS_SUMMARY, extract_vnext_prompt
 
 logging.basicConfig(
@@ -265,16 +265,21 @@ def run_monthly_audit(
     logger.info("月度架构大体检报告已归档至: %s", report_path)
 
     if config.dry_run:
-        logger.info("DRY_RUN=true，跳过企业微信推送，以下为月报预览：\n%s", report_md)
+        logger.info("DRY_RUN=true，跳过消息推送，以下为月报预览：\n%s", report_md)
         return 0
 
-    if not config.wecom_webhook_url:
-        logger.warning("未配置 WECOM_WEBHOOK_URL，跳过企业微信推送。")
+    if not config.pushplus_token and not config.wecom_webhook_url:
+        logger.warning("未配置 PUSHPLUS_TOKEN 或 WECOM_WEBHOOK_URL，跳过消息推送。")
         return 0
 
-    ok, details = send_wecom_markdown(config.wecom_webhook_url, report_md)
+    ok, details = notify_all(
+        f"月度基金系统架构大体检 ({month_label})",
+        report_md,
+        pushplus_token=config.pushplus_token,
+        wecom_webhook_url=config.wecom_webhook_url,
+    )
     for msg in details:
-        logger.info("企业微信推送结果: %s", msg)
+        logger.info("推送结果: %s", msg)
     return 0 if ok else 1
 
 

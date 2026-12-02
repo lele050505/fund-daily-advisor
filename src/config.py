@@ -22,6 +22,7 @@ class AppConfig:
     gemini_api_key: str
     gemini_model: str
     wecom_webhook_url: str
+    pushplus_token: str
     dry_run: bool
     holdings_path: Path
     reports_dir: Path
@@ -54,6 +55,7 @@ def load_config(holdings_path: str | Path | None = None, dry_run: bool | None = 
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen",
         wecom_webhook_url=os.getenv("WECOM_WEBHOOK_URL", "").strip(),
+        pushplus_token=os.getenv("PUSHPLUS_TOKEN", "").strip(),
         dry_run=final_dry_run,
         holdings_path=resolved_holdings,
         reports_dir=DEFAULT_REPORTS_DIR,

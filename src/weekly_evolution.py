@@ -20,7 +20,7 @@ from src.config import PROJECT_ROOT, load_config
 from src.etf_benchmark import BENCHMARK_ETF_MAP, map_fund_to_benchmark_etf
 from src.gemini_advisor import load_master_prompt
 from src.prediction_ledger import DEFAULT_LEDGER_PATH, backfill_ledger, format_weekly_ledger_markdown
-from src.wecom_notifier import send_wecom_markdown
+from src.wecom_notifier import notify_all
 
 logging.basicConfig(
     level=logging.INFO,
@@ -320,16 +320,21 @@ def run_weekly_evolution(
     logger.info("周度进化报告已归档至: %s", report_path)
 
     if config.dry_run:
-        logger.info("DRY_RUN=true，跳过企业微信推送，以下为周报预览：\n%s", report_md)
+        logger.info("DRY_RUN=true，跳过消息推送，以下为周报预览：\n%s", report_md)
         return 0
 
-    if not config.wecom_webhook_url:
-        logger.warning("未配置 WECOM_WEBHOOK_URL，跳过企业微信推送。")
+    if not config.pushplus_token and not config.wecom_webhook_url:
+        logger.warning("未配置 PUSHPLUS_TOKEN 或 WECOM_WEBHOOK_URL，跳过消息推送。")
         return 0
 
-    ok, details = send_wecom_markdown(config.wecom_webhook_url, report_md)
+    ok, details = notify_all(
+        f"每周量化系统体检与进化 ({today_str})",
+        report_md,
+        pushplus_token=config.pushplus_token,
+        wecom_webhook_url=config.wecom_webhook_url,
+    )
     for msg in details:
-        logger.info("企业微信推送结果: %s", msg)
+        logger.info("推送结果: %s", msg)
     return 0 if ok else 1
 
 

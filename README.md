@@ -37,11 +37,12 @@ fund-daily-advisor/
 
 ## 二、快速上手（GitHub 免费云端定时部署，推荐）
 
-### 第 1 步：准备两把钥匙（API Key 与 Webhook）
+### 第 1 步：准备两把钥匙（API Key 与微信推送 Token）
 1. **获取 Gemini API Key**：
    - 登录 [Google AI Studio](https://aistudio.google.com/apikey) 点击 **Create API key** 复制 Key。
-2. **获取企业微信群机器人 Webhook**：
-   - 在企业微信 PC 端/手机端打开一个你自己的群（可建一个只有你自己的单人/双人小群）→ 右上角 **群设置** → **群机器人** → **添加机器人** → 复制生成的 `Webhook 地址`（形如 `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxx`）。
+2. **获取个人微信推送 Token（推荐 PushPlus，无需企业微信）**：
+   - 打开 [PushPlus 官网](https://www.pushplus.plus/) → **微信扫码登录**并关注公众号 → 复制页面上的 **Token**（免费每日 200 条，直接推送到你的个人微信并支持完整 Markdown 表格排版）。
+   - *(备选)* 如需企业微信群推送，可获取企业微信内部群机器人 `Webhook 地址`。
 
 ### 第 2 步：填写你的支付宝持仓表
 编辑 [data/holdings.csv](data/holdings.csv)：
@@ -66,7 +67,8 @@ fund_code,fund_name,buy_date,after_15,amount,fee_rate,action,track_etf
 1. 在 GitHub 新建一个 **Private** 仓库（例如 `my-fund-advisor`），将本项目代码推送上去。
 2. 打开仓库页面 → **Settings** → **Secrets and variables** → **Actions** → **New repository secret**，添加以下变量：
    - `GEMINI_API_KEY`：粘贴你的 Gemini API Key（必填）
-   - `WECOM_WEBHOOK_URL`：粘贴你的企业微信群机器人 Webhook（必填）
+   - `PUSHPLUS_TOKEN`：粘贴你的 PushPlus 个人微信 Token（个人微信直推必填）
+   - `WECOM_WEBHOOK_URL`：*可选*，如需企业微信群同步推送可填
    - `GEMINI_MODEL`：可选，不填默认使用 `gemini-4-hydrogen`
 3. **开启 Actions 自动创建 PR 权限**（用于每周日 20:00 自动提交提示词进化 PR）：
    - 进入仓库 **Settings** → **Actions** → **General** → 底部 **Workflow permissions** → 勾选 **Read and write permissions** 与 **Allow GitHub Actions to create and approve pull requests** → 点击 **Save**。

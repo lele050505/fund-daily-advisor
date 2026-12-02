@@ -157,3 +157,69 @@ def send_wecom_markdown(
             time.sleep(0.5)
 
     return all_ok, details
+
+
+PUSHPLUS_SEND_URL = "https://www.pushplus.plus/send"
+
+
+def send_pushplus_markdown(
+    token: str,
+    title: str,
+    markdown_text: str,
+    timeout: int = 15,
+    post_func: Callable[..., requests.Response] | None = None,
+) -> tuple[bool, list[str]]:
+    """通过 PushPlus 公众号直推个人微信（支持完整长文 Markdown 排版）。"""
+    if not token:
+        return False, ["未配置 PUSHPLUS_TOKEN，跳过个人微信推送。"]
+
+    content = (markdown_text or "").strip()
+    if not content:
+        return False, ["消息内容为空，取消 PushPlus 推送。"]
+
+    sender = post_func or requests.post
+    payload = {
+        "token": token,
+        "title": title[:100] if title else "每日基金投研简报",
+        "content": content,
+        "template": "markdown",
+    }
+    try:
+        resp = sender(PUSHPLUS_SEND_URL, json=payload, timeout=timeout)
+        resp.raise_for_status()
+        data = resp.json()
+        code = data.get("code")
+        msg = data.get("msg", "unknown")
+        if code == 200:
+            return True, [f"PushPlus 个人微信推送成功 ({_utf8_len(content)} 字节)"]
+        return False, [f"PushPlus 个人微信推送失败: code={code}, msg={msg}"]
+    except Exception as exc:  # noqa: BLE001
+        return False, [f"PushPlus 个人微信请求异常: {exc}"]
+
+
+def notify_all(
+    title: str,
+    markdown_text: str,
+    *,
+    pushplus_token: str = "",
+    wecom_webhook_url: str = "",
+    post_func: Callable[..., requests.Response] | None = None,
+) -> tuple[bool, list[str]]:
+    """统一多通道推送：已配置 PushPlus 发个人微信，已配置企业微信 Webhook 发企业微信。"""
+    if not pushplus_token and not wecom_webhook_url:
+        return False, ["未配置 PUSHPLUS_TOKEN 或 WECOM_WEBHOOK_URL，跳过推送。"]
+
+    all_ok = True
+    details: list[str] = []
+
+    if pushplus_token:
+        ok_pp, msg_pp = send_pushplus_markdown(pushplus_token, title, markdown_text, post_func=post_func)
+        all_ok = all_ok and ok_pp
+        details.extend(msg_pp)
+
+    if wecom_webhook_url:
+        ok_wc, msg_wc = send_wecom_markdown(wecom_webhook_url, markdown_text, post_func=post_func)
+        all_ok = all_ok and ok_wc
+        details.extend(msg_wc)
+
+    return all_ok, details

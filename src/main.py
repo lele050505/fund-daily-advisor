@@ -17,7 +17,7 @@ from src.global_news import collect_global_news
 from src.market_flow import collect_market_flow
 from src.portfolio import calculate_portfolio
 from src.prediction_ledger import backfill_ledger, format_yesterday_deviation, record_prediction
-from src.wecom_notifier import send_wecom_markdown
+from src.wecom_notifier import notify_all
 
 logging.basicConfig(
     level=logging.INFO,
@@ -222,19 +222,27 @@ def run_pipeline(
     )
 
     if config.dry_run:
-        logger.info("DRY_RUN=true，跳过企业微信推送，以下为报告预览：\n%s", push_content)
+        logger.info("DRY_RUN=true，跳过消息推送，以下为报告预览：\n%s", push_content)
         return 0
 
-    if not config.wecom_webhook_url:
-        logger.warning("未配置 WECOM_WEBHOOK_URL，跳过企业微信推送。报告已保存在 %s。", saved_path)
+    if not config.pushplus_token and not config.wecom_webhook_url:
+        logger.warning("未配置 PUSHPLUS_TOKEN 或 WECOM_WEBHOOK_URL，跳过消息推送。报告已保存在 %s。", saved_path)
         return 0
 
-    ok, details = send_wecom_markdown(config.wecom_webhook_url, push_content)
+    mode_label = "晚间复盘" if resolved_mode == "post_close" else "盘中决策"
+    alert_prefix = "🚨 " if (alert_lvl in {"ORANGE", "RED"} or (parsed_state and int(parsed_state.get("urgent_actions_count", 0) or 0) > 0)) else ""
+    title = f"{alert_prefix}每日基金投研[{mode_label}] ({today_str})"
+    ok, details = notify_all(
+        title,
+        push_content,
+        pushplus_token=config.pushplus_token,
+        wecom_webhook_url=config.wecom_webhook_url,
+    )
     for msg in details:
-        logger.info("企业微信推送结果: %s", msg)
+        logger.info("推送结果: %s", msg)
 
     if not ok:
-        logger.error("企业微信推送存在失败分段。")
+        logger.error("消息推送存在失败记录。")
         return 1
     return 0
 

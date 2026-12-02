@@ -12,7 +12,7 @@ from src.etf_benchmark import collect_benchmark_etf_flows, evaluate_entry_signal
 from src.gemini_advisor import apply_fee_protection_guard, build_advisor_prompt, parse_report_json
 from src.main import run_pipeline
 from src.portfolio import calculate_portfolio, resolve_confirm_nav
-from src.wecom_notifier import send_wecom_markdown, split_markdown_by_bytes
+from src.wecom_notifier import notify_all, send_pushplus_markdown, send_wecom_markdown, split_markdown_by_bytes
 
 
 def _sample_nav_df() -> pd.DataFrame:
@@ -175,6 +175,43 @@ def test_wecom_send_mock():
     )
     assert ok is True
     assert len(details) == 1
+
+
+def test_pushplus_and_notify_all_mock():
+    """验证 PushPlus 个人微信直推封装与 notify_all 多通道分发。"""
+    fake_pp_resp = MagicMock()
+    fake_pp_resp.json.return_value = {"code": 200, "msg": "请求成功"}
+    fake_pp_resp.raise_for_status.return_value = None
+
+    ok_pp, details_pp = send_pushplus_markdown(
+        "fake-pushplus-token",
+        "每日基金简报",
+        "## 今日建议\n观望",
+        post_func=lambda *args, **kwargs: fake_pp_resp,
+    )
+    assert ok_pp is True
+    assert "推送成功" in details_pp[0]
+
+    # 测试 notify_all 同时分发 PushPlus 与企业微信（或单独 PushPlus）
+    def fake_multi(url, json=None, timeout=10):
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        if "pushplus" in url:
+            resp.json.return_value = {"code": 200, "msg": "ok"}
+        else:
+            resp.json.return_value = {"errcode": 0, "errmsg": "ok"}
+        return resp
+
+    ok_all, details_all = notify_all(
+        "每日简报",
+        "正文内容",
+        pushplus_token="fake-token",
+        wecom_webhook_url="",
+        post_func=fake_multi,
+    )
+    assert ok_all is True
+    assert len(details_all) == 1
+    assert "PushPlus" in details_all[0]
 
 
 def test_end_to_end_pipeline_dry_run(tmp_path: Path, monkeypatch):
