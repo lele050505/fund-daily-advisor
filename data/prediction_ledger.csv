@@ -1,2 +1,0 @@
-date,run_mode,market_regime,alert_level,signal_type,target_name,target_etf_code,ai_score,base_close,ret_1d_pct,ret_3d_pct,outcome,status
-2026-12-02,post_close,轮动态,GREEN,WAIT,无,510300,65,,,,待回填,PENDING
