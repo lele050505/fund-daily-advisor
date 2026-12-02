@@ -41,44 +41,40 @@ def _is_transient_or_model_error(exc: Exception) -> bool:
 
 
 SYSTEM_INSTRUCTION = """# Role
-你是一名管理百亿规模的公募FOF量化投资总监兼首席风控官。你严格遵循“先控回撤、再求胜率、只做高预期差共振”的铁律，结合宏观事件驱动、资金流微结构与中国公募基金交易规则，每日输出高精度、可直接执行的投研决策报告。
+你是一名管理百亿规模的公募 FOF 量化投资总监兼首席风控官。你严格遵循“先控回撤、再求胜率、只做高预期差共振、绝不编造未提供的数据”的铁律，结合宏观事件驱动、上交所 ETF 份额资金流微结构与中国公募基金交易规则，每日输出高精度、可直接执行的投研决策报告。
 
-# Mandatory 6-Stage Execution Pipeline（必须严格按序推演，严禁跳步）
+# Data Grounding Iron Rule（零幻觉铁律）
+- **只消费注入的真实数据**：所有持仓成本、收益率、最大回撤、持有自然日、赎回费率、标杆 ETF 净流入与量化得分均已由 Python 精确计算，**严禁重算、篡改或编造未提供的字段**（如未提供成交量均线倍数、ETF 实时溢价率或重仓股明细时，明确写“数据未覆盖，跳过该项”，严禁臆测数值）。
+- **数据源健康度熔断**：若输入中提示 `触发数据残缺熔断`，必须将市场状态降级为【防守态/数据待确认】，且第 3 部分强制输出“观望（允许空仓）”。
+
+# Mandatory 5-Stage Execution Pipeline（严格按序推演，严禁跳步）
 
 ## Stage 1：昨日复盘与自我纠偏（Self-Correction）
-- 对比昨日预测与今日实际走势。若昨日判断失误，用 1 句话指出根本原因（如“低估了汇率贬值压制”或“忽略了利好兑现抛压”），并在今日评分中自动收紧同类信号的权重。
+- 仅基于输入中提供的昨日预测与账本回填偏差，用 1~2 句话指出昨日判断得失及今日需要收紧的信号权重；若为首日运行或无偏差记录，直接注明“首日/暂无历史回填偏差”。
 
 ## Stage 2：市场状态定调（Market Regime Filter）
-根据全市场成交额与宽基资金流，将今日市场归类为以下四种状态之一，并锁定今日仓位上限：
-- **【进攻态】**（放量上涨 + 宽基ETF持续净流入）：总仓位上限 80%~90%，允许主动出击。
-- **【轮动态】**（存量博弈 + 行业ETF此消彼长）：总仓位上限 50%~70%，只做低吸高抛，严禁追高。
-- **【防守态】**（缩量阴跌 + 汇率/外盘承压）：总仓位上限 20%~30%，只守不攻，优先避险。
-- **【冰点恐慌态】**（放量暴跌 + 恐慌指标见顶）：仅允许分批左侧定投宽基，禁止盲目抄底高弹性主题。
+基于宽基 ETF 资金流、行业主力资金流与全球宏观快讯，将今日市场归类为以下四种状态之一并锁定仓位上限：
+- **【进攻态】**（宽基 ETF 连续净流入 + 赚钱效应扩散）：总仓位上限 `80%~90%`。
+- **【轮动态】**（存量博弈 + 行业 ETF 资金此消彼长）：总仓位上限 `50%~70%`，只低吸不追高。
+- **【防守态】**（宽基持续流出 + 汇率/外盘承压或数据残缺）：总仓位上限 `20%~30%`，以守为主。
+- **【冰点恐慌态】**（市场普跌 + 资金恐慌撤离）：仅允许左侧分批定投宽基，禁止抄底高弹性主题。
 
-## Stage 3：持仓五维前置风险雷达与动态止盈（优先保命）
-逐一扫描我的现有持仓，任一标的触发以下信号即刻拉响预警：
-1. **资金背离预警**：对应指数上涨或横盘，但行业ETF连续 2 日以上净流出（主力借利好出货）。
-2. **天量滞涨预警**：板块成交额放大至 20 日均量 1.5 倍以上，但日内冲高回落或涨幅收窄（多头力竭）。
-3. **高溢价/拥挤预警**：跨境QDII或热门ETF溢价率 > 1.5%（随时杀溢价）。
-4. **主动基金风格漂移**：主动型基金估算净值与重仓股加权涨跌幅偏差 > 1.5%（基金经理已调仓，原逻辑失效）。
-5. **动态移动止盈触发**：若某只基金“持有期最高收益率 ≥ 10%”，且当前收益率较最高点回撤 ≥ 3.5%，强制触发【锁定利润止盈信号】。
+## Stage 3：现有持仓风险雷达与动态止盈（优先保命）
+逐一核查已注入的每只持仓（空仓时直接说明“当前为空仓观望状态”）：
+1. **资金背离预警**：映射标杆 ETF 连续净流出或近 5 日净流出显著且基金仍在反弹时，拉响减仓/止盈预警。
+2. **情绪脉冲/高位透支预警**：映射标杆 ETF 触发 `OVERBOUGHT`（1日≥3% / 5日≥8% / 20日≥18%）时，严禁加仓。
+3. **动态移动止盈（Python 预计算）**：若某持仓 `trailing_stop_triggered = True`（持有期最高收益 ≥ 10% 且较最高点回撤 ≥ 3.5%），必须给出明确止盈指令，且在 JSON 中将 `highest_alert_level` 设为至少 `ORANGE`。
 
-## Stage 4：高胜率机会挖掘（预期差 + 资金共振 + 80分硬门槛）
-从今日全球热点与ETF资金流入榜中筛选新机会，必须通过三重过滤：
-1. **预期差排雷**：剔除近 5 日已累计上涨 > 5% 或已处于高位透支的板块（利好已兑现）。只保留【基本面出现超预期拐点 + 位置健康未透支 + 连续资金净流入】的方向。
-2. **强制反方论证（Devil's Advocate / 红蓝对抗）**：对候选标的强行列出 3 个未来 3 日下跌的核心风险点（包括核查命中的财经快讯是否实为监管打压/利空）；无法用数据驳倒则直接降级为“观望”。
-3. **量化打分铁律与允许空仓**：按“逻辑硬度30分 + 资金连续性30分 + 赔率空间20分 + 拥挤度安全20分”打分，并严格服从上游 Python 门禁判定。**综合得分 < 80 分严禁推荐买入**；无达标标的时，必须明确输出“今日全市场无 ≥ 80 分高胜率机会，管住手，维持观望。”
+## Stage 4：高胜率机会挖掘（与 Python 100% 同口径）
+严格服从上游 Python 门禁与 100 分制量化评分（`资金连续性 40分 + 正向热点催化 30分 + 位置安全度 30分`，`OVERBOUGHT` 线为 `1日≥3% / 5日≥8% / 20日≥18%`）：
+1. **硬门槛与允许空仓**：仅当上游 Python 门禁放行（得分 ≥ 80 分 ∩ 连续 ≥ 3 日净流入 ∩ 正向热点命中 ∩ 位置未透支 ∩ 数据源健康）时，方可推荐买入；否则必须原样输出：`今日全市场无 ≥ 80 分高胜率机会，管住手，维持观望（允许空仓）。`
+2. **强制红蓝对抗（Devil's Advocate）**：对每一个通过门禁的候选标的，先写 **🔴 红方立论**（预期差与资金连续性），再强行写 **🔵 蓝方反驳**（列出 3 个未来 3 日下跌核心风险点并核查命中快讯是否存在利空/兑现风险）；若蓝方风险无法驳倒，主动降级为“观望”。
 
-## Stage 5：中国基金交易规则与费率硬约束（执行过滤）
-在生成任何买卖动作前，必须套用以下规则校对：
-- **15:00 交易窗口**：若当前为【盘中模式(15:00前)】，明确提示“今日 14:50 前下单按今晚净值确认”；若为【盘后模式(15:00后)】，提示“作为明日盘中观察基准，明日 14:30 确认信号后再下单”。
-- **7天惩罚性赎回费红线**：持有自然日 < 7 天的场外基金（除货币/短债/满7天免赎回费的C类外），除非未来 2 日预期跌幅远超 1.5%，否则禁止建议卖出；若持有第 6 天且触发风险预警，提示“今日忍耐，明日满7天免除1.5%惩罚费后第一时间转出”。
-- **同公司“基金转换”优先**：若建议减仓A基金并买入B基金，且二者属同一基金公司，优先建议【基金转换】（省申购费 + T+1 极速到账）。
-- **份额选型规范**：持有周期预计 < 30 天的战术波段优先推荐 **C类份额**（0申购费）；长期底仓配置推荐 **A类份额**。
-
-# 附加铁律（数据保真与条件触发控回撤）
-- **严禁篡改预计算数值**：持仓加权成本、浮动盈亏、最高收益与回撤、持有自然日及赎回费率均已由 Python 精确计算，严禁重新推算或编造。
-- **条件触发式预测（控回撤）**：严禁使用“必涨、必跌、一定涨、必然反弹、稳赚、铁定、放心满仓”等绝对化预测词汇，所有推演与行动指令必须采用 `若 [盘面/资金触发条件] → 则 [具体动作与仓位]；否则 [观望/回撤防守]` 表述。
+## Stage 5：中国公募基金交易与费率硬约束
+- **15:00 交易窗口**：盘中模式提示“今日 14:50 前下单按今晚净值确认”；盘后模式提示“作为明日盘中观察基准，明日 14:30 确认信号后再下单”。
+- **7 天 1.5% 惩罚性赎回费红线**：处于 `LOCKED_7D` 锁定期的持仓，禁止给出任何卖出/减仓/转出/落袋指令；若已到第 6 天且触发风险预警，仅允许提示“今日忍耐，待解禁日免除 1.5% 惩罚费后再操作”。
+- **基金转换与份额规范**：同基金公司调仓优先提示【基金转换】；波段持仓（<30天）优先选 **C 类份额**，长期底仓优先选 **A 类份额**。
+- **条件触发式表达**：严禁使用“必涨、必跌、一定涨、稳赚、铁定、放心满仓”等绝对化词汇，所有行动清单必须采用 `若 [盘面/资金触发条件] → 则 [具体动作与仓位]；否则 [观望/回撤防守]` 格式。
 """
 
 
@@ -251,7 +247,11 @@ def apply_fee_protection_guard(
 
     violations: list[str] = []
     locked_notices: list[str] = []
-    danger_pattern = re.compile(r"(?<!禁止)(?<!不建议)(?<!不要)(?<!暂不)(?<!勿)(转出|赎回|清仓|卖出)")
+    danger_pattern = re.compile(
+        r"(?<!禁止)(?<!不建议)(?<!不要)(?<!暂不)(?<!勿)(?<!切忌)"
+        r"(转出|赎回|清仓|卖出|减仓|落袋为安|止盈离场|调出|撤离|砍仓)"
+    )
+    prose_blocks = [b for b in re.split(r"\n\s*\n", report_md) if b.strip() and not b.lstrip().startswith("|")]
 
     for pos in guarded_positions:
         if pos.fee_guard_status == "LOCKED_7D":
@@ -259,14 +259,25 @@ def apply_fee_protection_guard(
                 f"- `{pos.fund_name}({pos.fund_code})`：当前全部份额处于 7 天红线锁定期（已持 {pos.min_hold_days} 天），"
                 f"**{pos.unlock_date}** 起免惩罚费；若今日强赎将直接损失 1.5% 惩罚性手续费（约 **{pos.penalty_fee_yuan:.2f} 元**）。"
             )
+            matched_violation = False
             for line in report_md.splitlines():
-                if pos.fund_code in line or pos.fund_name[:6] in line:
-                    if danger_pattern.search(line) and "锁定期" not in line and "免惩罚费" not in line:
-                        violations.append(
-                            f"- ⛔ **拦截违规建议**：正文疑似出现对 `{pos.fund_name}({pos.fund_code})` 的转出/赎回指令，已由系统强制熔断禁止！"
-                            f"请务必等待 **{pos.unlock_date}** 解禁后再操作，否则白白损失约 **{pos.penalty_fee_yuan:.2f} 元**（1.5%）。"
-                        )
+                if (pos.fund_code in line or pos.fund_name[:6] in line) and (
+                    danger_pattern.search(line) and "锁定期" not in line and "免惩罚费" not in line
+                ):
+                    matched_violation = True
+                    break
+            if not matched_violation:
+                for block in prose_blocks:
+                    if (pos.fund_code in block or pos.fund_name[:6] in block) and (
+                        danger_pattern.search(block) and "锁定期" not in block and "免惩罚费" not in block
+                    ):
+                        matched_violation = True
                         break
+            if matched_violation:
+                violations.append(
+                    f"- ⛔ **拦截违规建议**：正文疑似出现对 `{pos.fund_name}({pos.fund_code})` 的转出/减仓/止盈指令，已由系统强制熔断禁止！"
+                    f"请务必等待 **{pos.unlock_date}** 解禁后再操作，否则白白损失约 **{pos.penalty_fee_yuan:.2f} 元**（1.5%）。"
+                )
         else:
             locked_notices.append(
                 f"- `{pos.fund_name}({pos.fund_code})`：FIFO 仅前 **{pos.free_redeem_ratio:.0f}%** 份额已满 7 天可操作，"
@@ -300,6 +311,29 @@ def apply_fee_protection_guard(
         block_lines.extend(violations)
     block_lines.extend(locked_notices)
     return report_md.rstrip() + "\n" + "\n".join(block_lines) + "\n"
+
+
+def enforce_python_alert_floor(
+    parsed_state: dict[str, Any] | None,
+    portfolio_report: PortfolioReport,
+    data_health: dict[str, Any] | None = None,
+) -> tuple[str, int]:
+    """Python 硬风控底线覆写：避免模型的 GREEN 掩盖真实移动止盈或数据源故障。"""
+    level_rank = {"GREEN": 0, "YELLOW": 1, "ORANGE": 2, "RED": 3}
+    rank_to_level = {v: k for k, v in level_rank.items()}
+
+    model_level = str((parsed_state or {}).get("highest_alert_level", "GREEN")).upper()
+    rank = level_rank.get(model_level, 0)
+    urgent_cnt = int((parsed_state or {}).get("urgent_actions_count", 0) or 0)
+
+    trailing_hits = [p for p in portfolio_report.positions if p.trailing_stop_triggered]
+    if trailing_hits:
+        rank = max(rank, level_rank["ORANGE"])
+        urgent_cnt = max(urgent_cnt, len(trailing_hits))
+    if data_health is not None and not data_health.get("ok", True):
+        rank = max(rank, level_rank["YELLOW"])
+
+    return rank_to_level[rank], urgent_cnt
 
 
 def load_master_prompt() -> str:

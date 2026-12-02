@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import logging
+import re
+import time
 from datetime import date
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 import akshare as ak
 import pandas as pd
@@ -16,6 +18,21 @@ import pandas as pd
 from src.etf_benchmark import collect_benchmark_etf_flows
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
+
+
+def _retry_call(fn: Callable[[], T], retries: int = 2, delay_sec: float = 2.0) -> T:
+    """轻量指数退避重试，应对 GitHub Actions 海外节点偶发 502/断连。"""
+    last_exc: Exception | None = None
+    for i in range(retries + 1):
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if i < retries:
+                time.sleep(delay_sec * (i + 1))
+    assert last_exc is not None
+    raise last_exc
 
 
 def _pick_column(df: pd.DataFrame, candidates: list[str]) -> str | None:
@@ -38,62 +55,72 @@ def _to_numeric(series: pd.Series) -> pd.Series:
 
 
 def fetch_etf_flow_summary(top_n: int = 10) -> dict[str, Any]:
-    """拉取全市场场内 ETF 行情，提取成交活跃、领涨及领跌标的。"""
+    """拉取全市场场内 ETF 行情：东财主源(重试) -> 新浪 ETF 备用源降级。"""
     result: dict[str, Any] = {
         "ok": False,
+        "source": "",
         "top_gainers": [],
         "top_losers": [],
         "top_turnover": [],
         "error": None,
     }
-    try:
-        df = ak.fund_etf_spot_em()
-        if df is None or df.empty:
-            result["error"] = "fund_etf_spot_em 返回空表"
+    sources = [
+        ("东方财富", lambda: ak.fund_etf_spot_em()),
+        ("新浪财经兜底", lambda: ak.fund_etf_category_sina(symbol="ETF基金")),
+    ]
+    errors: list[str] = []
+    for src_name, loader in sources:
+        try:
+            df = _retry_call(loader, retries=1, delay_sec=2.0)
+            if df is None or df.empty:
+                raise ValueError(f"{src_name}返回空表")
+
+            code_col = _pick_column(df, ["代码", "基金代码"])
+            name_col = _pick_column(df, ["名称", "基金简称"])
+            pct_col = _pick_column(df, ["涨跌幅"])
+            amt_col = _pick_column(df, ["成交额"])
+            price_col = _pick_column(df, ["最新价", "现价"])
+
+            if not all([code_col, name_col, pct_col, amt_col]):
+                raise ValueError(f"ETF 字段缺失，现有列: {list(df.columns)}")
+
+            work = df.copy()
+            work["_pct"] = _to_numeric(work[pct_col])
+            work["_amt"] = _to_numeric(work[amt_col])
+            work["_price"] = _to_numeric(work[price_col]) if price_col else None
+            work = work.dropna(subset=["_pct", "_amt"])
+
+            # 过滤成交额过小的僵尸 ETF（阈值 5000 万元，若过滤后不足则放宽）
+            liquid = work[work["_amt"] >= 5e7]
+            if len(liquid) < top_n * 2:
+                liquid = work[work["_amt"] > 0]
+
+            def _extract_rows(sub_df: pd.DataFrame) -> list[dict[str, Any]]:
+                rows = []
+                for _, r in sub_df.iterrows():
+                    raw_code = re.sub(r"^[a-zA-Z]+", "", str(r[code_col])).strip()
+                    rows.append(
+                        {
+                            "code": raw_code.zfill(6),
+                            "name": str(r[name_col]),
+                            "pct_change": round(float(r["_pct"]), 2),
+                            "turnover_yi": round(float(r["_amt"]) / 1e8, 2),
+                            "price": round(float(r["_price"]), 4) if pd.notna(r["_price"]) else None,
+                        }
+                    )
+                return rows
+
+            result["top_gainers"] = _extract_rows(liquid.sort_values("_pct", ascending=False).head(top_n))
+            result["top_losers"] = _extract_rows(liquid.sort_values("_pct", ascending=True).head(top_n))
+            result["top_turnover"] = _extract_rows(liquid.sort_values("_amt", ascending=False).head(top_n))
+            result["ok"] = True
+            result["source"] = src_name
             return result
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{src_name}: {exc}")
+            logger.warning("拉取场内 ETF 行情(%s)失败: %s", src_name, exc)
 
-        code_col = _pick_column(df, ["代码", "基金代码"])
-        name_col = _pick_column(df, ["名称", "基金简称"])
-        pct_col = _pick_column(df, ["涨跌幅"])
-        amt_col = _pick_column(df, ["成交额"])
-        price_col = _pick_column(df, ["最新价", "现价"])
-
-        if not all([code_col, name_col, pct_col, amt_col]):
-            result["error"] = f"ETF 字段缺失，现有列: {list(df.columns)}"
-            return result
-
-        work = df.copy()
-        work["_pct"] = _to_numeric(work[pct_col])
-        work["_amt"] = _to_numeric(work[amt_col])
-        work["_price"] = _to_numeric(work[price_col]) if price_col else None
-        work = work.dropna(subset=["_pct", "_amt"])
-
-        # 过滤成交额过小的僵尸 ETF（阈值 5000 万元，若过滤后不足则放宽）
-        liquid = work[work["_amt"] >= 5e7]
-        if len(liquid) < top_n * 2:
-            liquid = work[work["_amt"] > 0]
-
-        def _extract_rows(sub_df: pd.DataFrame) -> list[dict[str, Any]]:
-            rows = []
-            for _, r in sub_df.iterrows():
-                rows.append(
-                    {
-                        "code": str(r[code_col]).zfill(6),
-                        "name": str(r[name_col]),
-                        "pct_change": round(float(r["_pct"]), 2),
-                        "turnover_yi": round(float(r["_amt"]) / 1e8, 2),
-                        "price": round(float(r["_price"]), 4) if pd.notna(r["_price"]) else None,
-                    }
-                )
-            return rows
-
-        result["top_gainers"] = _extract_rows(liquid.sort_values("_pct", ascending=False).head(top_n))
-        result["top_losers"] = _extract_rows(liquid.sort_values("_pct", ascending=True).head(top_n))
-        result["top_turnover"] = _extract_rows(liquid.sort_values("_amt", ascending=False).head(top_n))
-        result["ok"] = True
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("拉取场内 ETF 行情失败: %s", exc)
-        result["error"] = str(exc)
+    result["error"] = " | ".join(errors)
     return result
 
 
@@ -110,7 +137,11 @@ def fetch_sector_fund_flow(indicator: str = "今日", top_n: int = 10) -> dict[s
         sector_fn = getattr(ak, "stock_fund_flow_sector_rank_em", None) or getattr(
             ak, "stock_sector_fund_flow_rank"
         )
-        df = sector_fn(indicator=indicator, sector_type="行业资金流")
+        df = _retry_call(
+            lambda: sector_fn(indicator=indicator, sector_type="行业资金流"),
+            retries=1,
+            delay_sec=1.5,
+        )
         if df is None or df.empty:
             result["error"] = f"stock_sector_fund_flow_rank({indicator}) 返回空表"
             return result
@@ -328,4 +359,26 @@ def collect_market_flow(ref_date: date | None = None) -> dict[str, Any]:
         "sector_5d": sector_5d,
         "open_rank": open_rank,
         "summary_text": "\n".join(lines),
+    }
+
+
+def compute_data_health(market_data: dict[str, Any], news_data: dict[str, Any]) -> dict[str, Any]:
+    """数据源完整度门禁：关键行情缺失 >= 50% 或核心标杆 ETF 失败时强制降级观望，禁止开新仓。"""
+    checks = {
+        "benchmark_etf": bool((market_data.get("benchmark_etf") or {}).get("ok")),
+        "etf": bool((market_data.get("etf") or {}).get("ok")),
+        "sector_today": bool((market_data.get("sector_today") or {}).get("ok")),
+        "global_news": int((news_data or {}).get("count", 0)) >= 5,
+    }
+    passed = sum(checks.values())
+    ratio = passed / len(checks)
+    degraded = (not checks["benchmark_etf"]) or (ratio < 0.5)
+    failed_keys = [k for k, v in checks.items() if not v]
+    score_pct = int(ratio * 100)
+    status_note = "⛔ 触发数据残缺熔断，今日强制观望禁止新开仓" if degraded else "✅ 数据可信"
+    return {
+        "ok": not degraded,
+        "score_pct": score_pct,
+        "failed_sources": failed_keys,
+        "summary": f"数据源健康度 {score_pct}%（缺失: {failed_keys or '无'}） -> {status_note}",
     }

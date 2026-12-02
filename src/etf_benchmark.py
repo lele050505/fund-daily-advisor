@@ -207,20 +207,37 @@ def _assess_chase_risk(
     pct_5d: float | None,
     pct_20d: float | None,
 ) -> tuple[str, str]:
-    """涨跌幅前置核查：判断当前位置是否已利好充分计价（防追高接盘）。"""
+    """涨跌幅前置核查（与 Master Prompt 同口径）：缺失数据返回 UNKNOWN，严禁白送满分。"""
+    if pct_1d is None and pct_5d is None and pct_20d is None:
+        return "UNKNOWN", "❓行情缺失(禁止开仓)"
     if (
         (pct_1d is not None and pct_1d >= 3.0)
-        or (pct_5d is not None and pct_5d >= 10.0)
-        or (pct_20d is not None and pct_20d >= 20.0)
+        or (pct_5d is not None and pct_5d >= 8.0)
+        or (pct_20d is not None and pct_20d >= 18.0)
     ):
         return "OVERBOUGHT", "⛔高位透支(禁追高)"
     if (
         (pct_1d is not None and pct_1d >= 1.8)
-        or (pct_5d is not None and pct_5d >= 6.0)
+        or (pct_5d is not None and pct_5d >= 5.0)
         or (pct_20d is not None and pct_20d >= 12.0)
     ):
         return "ELEVATED", "⚠️涨幅偏高(仅回踩低吸)"
     return "HEALTHY", "✅位置健康(具预期差)"
+
+
+# 利空/风险关键词库：命中任意项直接取消热点加分并触发利空拦截，防止把暴雷当催化
+NEGATIVE_NEWS_KEYWORDS: tuple[str, ...] = (
+    "制裁", "出口管制", "实体清单", "加征关税", "反倾销", "立案调查", "处罚", "约谈",
+    "暴雷", "大幅预亏", "业绩下滑", "减持", "清仓式减持", "停牌", "退市", "违约",
+    "监管打压", "暂停IPO", "利空", "大跌", "崩盘", "下调评级", "砍单", "不及预期",
+)
+
+
+def _classify_news_polarity(text: str) -> str:
+    """简易极性过滤：识别明确利空快讯，避免将监管打压或暴雷误判为正向催化。"""
+    if any(neg in text for neg in NEGATIVE_NEWS_KEYWORDS):
+        return "NEGATIVE"
+    return "POSITIVE_OR_NEUTRAL"
 
 
 # 主流财经媒体新闻关键词补充表（用于开仓交集门禁）
@@ -254,8 +271,12 @@ def _keyword_in_text(keyword: str, text: str) -> bool:
     return keyword in text
 
 
-def _score_etf_candidate(metric: BenchmarkETFMetric, matched_news_count: int) -> tuple[int, dict[str, int]]:
-    """计算 100 分制量化开仓得分：资金流(40) + 热点催化(30) + 预期差与位置安全度(30)。"""
+def _score_etf_candidate(
+    metric: BenchmarkETFMetric,
+    positive_news_count: int,
+    negative_news_count: int = 0,
+) -> tuple[int, dict[str, int]]:
+    """计算 100 分制量化开仓得分：资金流(40) + 正向热点催化(30) + 位置安全度(30)。"""
     # 1. 资金流持续性与强度（满分 40）
     if metric.consecutive_inflow_days >= 3:
         flow_days_score = 25
@@ -276,15 +297,17 @@ def _score_etf_candidate(metric: BenchmarkETFMetric, matched_news_count: int) ->
         flow_amt_score = 0
     flow_score = flow_days_score + flow_amt_score
 
-    # 2. 主流财经热点催化（满分 30）
-    if matched_news_count >= 2:
+    # 2. 正向财经热点催化（满分 30；同板块存在明确利空快讯时清零）
+    if negative_news_count > 0:
+        news_score = 0
+    elif positive_news_count >= 2:
         news_score = 30
-    elif matched_news_count == 1:
+    elif positive_news_count == 1:
         news_score = 20
     else:
         news_score = 0
 
-    # 3. 预期差与位置安全度（满分 30）
+    # 3. 预期差与位置安全度（满分 30；行情缺失 UNKNOWN 得 0 分，严禁白送满分）
     if metric.chase_risk_level == "HEALTHY":
         position_score = 30
     elif metric.chase_risk_level == "ELEVATED":
@@ -292,8 +315,13 @@ def _score_etf_candidate(metric: BenchmarkETFMetric, matched_news_count: int) ->
     else:
         position_score = 0
 
-    total = flow_score + news_score + position_score
-    return total, {"flow": flow_score, "news": news_score, "position": position_score}
+    total = max(0, flow_score + news_score + position_score - (15 if negative_news_count > 0 else 0))
+    return total, {
+        "flow": flow_score,
+        "news": news_score,
+        "position": position_score,
+        "neg_hits": negative_news_count,
+    }
 
 
 def evaluate_entry_signals(
@@ -301,8 +329,9 @@ def evaluate_entry_signals(
     news_data: dict[str, Any] | None,
     min_consecutive_days: int = 3,
     min_entry_score: int = 80,
+    data_health: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """80分硬门槛 + 允许空仓门禁：需同时满足连续>=3日流入 ∩ 热点命中 ∩ 非透支 ∩ 综合评分>=80。"""
+    """80分硬门槛 + 允许空仓门禁：需满足连续>=3日流入 ∩ 正向热点 ∩ 位置健康 ∩ 数据健康 ∩ >=80分。"""
     by_code: dict[str, BenchmarkETFMetric] = (benchmark_etf_data or {}).get("by_code", {})
     raw_items: list[dict[str, str]] = (news_data or {}).get("items") or []
     if not raw_items and (news_data or {}).get("summary_text"):
@@ -312,8 +341,10 @@ def evaluate_entry_signals(
             if line.strip()
         ]
 
+    data_broken = bool(data_health is not None and not data_health.get("ok", True))
     flow_qualified: list[BenchmarkETFMetric] = []
     overbought_blocked: list[dict[str, Any]] = []
+    negative_blocked: list[dict[str, Any]] = []
     score_blocked: list[dict[str, Any]] = []
     signals: list[dict[str, Any]] = []
     all_scores: list[tuple[int, str, str]] = []
@@ -321,7 +352,8 @@ def evaluate_entry_signals(
     for code, metric in by_code.items():
         spec = BENCHMARK_ETF_MAP.get(code)
         kw_pool = tuple(dict.fromkeys(NEWS_SYNONYM_MAP.get(code, ()) + (spec.keywords if spec else ())))
-        matched_news: list[str] = []
+        positive_news: list[str] = []
+        negative_news: list[str] = []
         matched_kws: list[str] = []
 
         for item in raw_items:
@@ -331,16 +363,24 @@ def evaluate_entry_signals(
                 matched_kws.extend(hits)
                 title_txt = item.get("title") or blob[:60]
                 src_txt = item.get("source", "")
-                matched_news.append(f"({src_txt}) {title_txt}" if src_txt else title_txt)
+                formatted = f"({src_txt}) {title_txt}" if src_txt else title_txt
+                if _classify_news_polarity(blob) == "NEGATIVE":
+                    negative_news.append(formatted)
+                else:
+                    positive_news.append(formatted)
 
-        score, breakdown = _score_etf_candidate(metric, len(matched_news))
+        score, breakdown = _score_etf_candidate(
+            metric,
+            positive_news_count=len(positive_news),
+            negative_news_count=len(negative_news),
+        )
         all_scores.append((score, metric.name, metric.code))
 
         if metric.consecutive_inflow_days < min_consecutive_days or metric.net_inflow_3d_yi <= 0:
             continue
         flow_qualified.append(metric)
 
-        if matched_news:
+        if positive_news or negative_news:
             payload = {
                 "code": metric.code,
                 "name": metric.name,
@@ -355,10 +395,14 @@ def evaluate_entry_signals(
                 "chase_risk_level": metric.chase_risk_level,
                 "expectation_gap_tag": metric.expectation_gap_tag,
                 "matched_keywords": list(dict.fromkeys(matched_kws))[:5],
-                "matched_news": matched_news[:2],
+                "matched_news": (positive_news or negative_news)[:2],
+                "negative_news": negative_news[:2],
             }
-            # 预期差与涨跌幅前置核查：若短期已暴涨透支，拦截新买入信号
-            if metric.chase_risk_level == "OVERBOUGHT":
+            if data_broken:
+                continue
+            if negative_news:
+                negative_blocked.append(payload)
+            elif metric.chase_risk_level in {"OVERBOUGHT", "UNKNOWN"}:
                 overbought_blocked.append(payload)
             elif score < min_entry_score:
                 score_blocked.append(payload)
@@ -370,17 +414,25 @@ def evaluate_entry_signals(
     top_score = all_scores[0][0] if all_scores else 0
     top_desc = f"{all_scores[0][1]}({all_scores[0][2]}): {top_score}分" if all_scores else "无数据"
 
-    triggered = len(signals) > 0
-    decision = "触发新买入信号" if triggered else "观望（允许空仓）"
+    triggered = (len(signals) > 0) and (not data_broken)
+    if data_broken:
+        decision = "观望（数据残缺熔断）"
+    elif triggered:
+        decision = "触发新买入信号"
+    else:
+        decision = "观望（允许空仓）"
 
     lines = [
         (
             f"开仓阈值与预期差前置核查（硬门槛 >= {min_entry_score}分 ∩ 连续≥{min_consecutive_days}日净流入 "
-            f"∩ 热点命中 ∩ 未透支）：**{decision}** | 今日全市场最高分：{top_desc}"
+            f"∩ 正向热点 ∩ 未透支 ∩ 数据健康）：**{decision}** | 今日全市场最高分：{top_desc}"
         ),
     ]
+    if data_health and data_health.get("summary"):
+        lines.append(f"- {data_health['summary']}")
+
     if triggered:
-        lines.append(f"【通过 {min_entry_score} 分硬门槛与三重核查的标的】")
+        lines.append(f"【通过 {min_entry_score} 分硬门槛与多维核查的标的】")
         for sig in signals:
             news_preview = "；".join(sig["matched_news"])
             p1 = f"{sig['pct_1d']:+.2f}%" if sig["pct_1d"] is not None else "N/A"
@@ -393,22 +445,28 @@ def evaluate_entry_signals(
                 f"命中关键词 {sig['matched_keywords']}，快讯：{news_preview}"
             )
     else:
+        if negative_blocked:
+            neg_desc = "；".join(
+                f"{b['name']}({b['code']}, 命中利空: {'; '.join(b['negative_news'])})"
+                for b in negative_blocked
+            )
+            lines.append(f"- ⛔ **利空极性排雷拦截**（快讯含监管/暴雷/减持等负面词汇，禁止计为正向催化）：{neg_desc}。")
         if overbought_blocked:
             blocked_desc = "；".join(
                 f"{b['name']}({b['code']}, {b['score']}分, 1日{b['pct_1d']}%/5日{b['pct_5d']}% -> {b['expectation_gap_tag']})"
                 for b in overbought_blocked
             )
-            lines.append(f"- ⛔ **涨跌幅前置核查拦截**（资金与热点均达标，但短期涨幅透支/已充分计价）：{blocked_desc}。")
+            lines.append(f"- ⛔ **涨跌幅前置核查拦截（含行情缺失）**（防高位接盘或盲买）：{blocked_desc}。")
         if score_blocked:
             sb_desc = "；".join(
                 f"{b['name']}({b['code']}, {b['score']}分 < {min_entry_score}分硬门槛)"
                 for b in score_blocked
             )
             lines.append(f"- ⛔ **80分硬门槛拦截**（未达稳健开仓分值，防过度交易）：{sb_desc}。")
-        if not overbought_blocked and not score_blocked:
+        if not data_broken and not negative_blocked and not overbought_blocked and not score_blocked:
             if flow_qualified:
                 names = "、".join(f"{m.name}({m.code}, 连入{m.consecutive_inflow_days}天)" for m in flow_qualified)
-                lines.append(f"- 仅资金流达标但未命中今日主流热点：{names}。")
+                lines.append(f"- 仅资金流达标但未命中今日正向主流热点：{names}。")
             else:
                 lines.append(f"- 今日全市场标杆 ETF 均未达到“连续≥{min_consecutive_days}日资金净流入”阈值。")
         lines.append(f"- 门禁结论：**当前无 ≥{min_entry_score} 分高胜率标的，第 3 部分必须输出「观望（允许空仓）」，严禁勉强建仓。**")
@@ -420,8 +478,10 @@ def evaluate_entry_signals(
         "min_entry_score": min_entry_score,
         "top_score": top_score,
         "flow_qualified_codes": [m.code for m in flow_qualified],
+        "negative_blocked": negative_blocked,
         "overbought_blocked": overbought_blocked,
         "score_blocked": score_blocked,
+        "data_health": data_health,
         "signals": signals,
         "summary_text": "\n".join(lines),
     }

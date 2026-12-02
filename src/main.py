@@ -12,9 +12,9 @@ from typing import Any
 
 from src.config import load_config
 from src.etf_benchmark import evaluate_entry_signals
-from src.gemini_advisor import generate_daily_advice, parse_report_json
+from src.gemini_advisor import enforce_python_alert_floor, generate_daily_advice, parse_report_json
 from src.global_news import collect_global_news
-from src.market_flow import collect_market_flow
+from src.market_flow import collect_market_flow, compute_data_health
 from src.portfolio import calculate_portfolio
 from src.prediction_ledger import backfill_ledger, format_yesterday_deviation, record_prediction
 from src.wecom_notifier import notify_all
@@ -128,7 +128,18 @@ def run_pipeline(
     logger.info("2/4 采集全球实时财经热点...")
     news_data = collect_global_news()
 
-    entry_gate = evaluate_entry_signals(market_data.get("benchmark_etf"), news_data)
+    data_health = compute_data_health(market_data, news_data)
+    logger.info("数据源健康度检查: %s", data_health["summary"])
+    market_data = {
+        **market_data,
+        "summary_text": f"{data_health['summary']}\n\n{market_data.get('summary_text', '')}".strip(),
+    }
+
+    entry_gate = evaluate_entry_signals(
+        market_data.get("benchmark_etf"),
+        news_data,
+        data_health=data_health,
+    )
     logger.info("开仓阈值门禁判定: %s", entry_gate["decision"])
 
     logger.info("3/4 精算个人支付宝持仓盈亏并映射赛道 ETF（读取 %s）...", config.holdings_path)
@@ -161,12 +172,18 @@ def run_pipeline(
     logger.info("每日简报已归档至: %s", saved_path)
 
     parsed_state = parse_report_json(report_md)
+    alert_lvl, urgent_cnt = enforce_python_alert_floor(
+        parsed_state,
+        portfolio_report,
+        data_health=data_health,
+    )
     push_content = report_md
     history_record: dict[str, Any] = {
         "date": today_str,
         "run_mode": resolved_mode,
         "entry_gate_decision": entry_gate.get("decision"),
         "top_score": entry_gate.get("top_score", 0),
+        "data_health_score": data_health.get("score_pct", 100),
         "entry_signals": [
             {"code": s.get("code"), "name": s.get("name"), "score": s.get("score")}
             for s in (entry_gate.get("signals") or [])
@@ -175,18 +192,16 @@ def run_pipeline(
     if parsed_state:
         save_latest_state(config.reports_dir, parsed_state)
         history_record["parsed"] = parsed_state
-        alert_level = str(parsed_state.get("highest_alert_level", "GREEN")).upper()
-        urgent_cnt = int(parsed_state.get("urgent_actions_count", 0) or 0)
-        if alert_level in {"ORANGE", "RED"} or urgent_cnt > 0:
-            push_content = (
-                f"> 🚨 **【高危风控/紧急操作强提醒】** 预警等级：`{alert_level}` | "
-                f"紧急动作数：`{urgent_cnt}` | 市场状态：`{parsed_state.get('market_regime', '')}`\n\n"
-                + report_md
-            )
+    if alert_lvl in {"ORANGE", "RED"} or urgent_cnt > 0:
+        regime_note = str((parsed_state or {}).get("market_regime") or entry_gate.get("decision") or "风控触发")
+        push_content = (
+            f"> 🚨 **【高危风控/紧急操作强提醒】** 预警等级：`{alert_lvl}` | "
+            f"紧急动作数：`{urgent_cnt}` | 市场状态：`{regime_note}`\n\n"
+            + report_md
+        )
     append_decision_history(config.holdings_path.parent / "decision_history.jsonl", history_record)
 
     # 同步写入“预测-实际结果”自动回填账本
-    alert_lvl = str((parsed_state or {}).get("highest_alert_level", "GREEN")).upper()
     regime_str = str((parsed_state or {}).get("market_regime") or entry_gate.get("decision") or "未知")
     signals = entry_gate.get("signals") or []
     if signals:
@@ -230,7 +245,7 @@ def run_pipeline(
         return 0
 
     mode_label = "晚间复盘" if resolved_mode == "post_close" else "盘中决策"
-    alert_prefix = "🚨 " if (alert_lvl in {"ORANGE", "RED"} or (parsed_state and int(parsed_state.get("urgent_actions_count", 0) or 0) > 0)) else ""
+    alert_prefix = "🚨 " if (alert_lvl in {"ORANGE", "RED"} or urgent_cnt > 0) else ""
     title = f"{alert_prefix}每日基金投研[{mode_label}] ({today_str})"
     ok, details = notify_all(
         title,

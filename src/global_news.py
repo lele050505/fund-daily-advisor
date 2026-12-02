@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 RSS_FEEDS: list[tuple[str, str]] = [
     ("CNBC Top News", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114"),
     ("CNBC Markets", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664"),
-    ("Yahoo Finance", "https://finance.yahoo.com/news/rssindex"),
+    ("Yahoo Finance", "https://feeds.finance.yahoo.com/rss/2.0/headline?s=%5EGSPC,%5EIXIC&region=US&lang=en-US"),
 ]
 
 
