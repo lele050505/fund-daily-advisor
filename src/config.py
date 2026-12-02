@@ -52,7 +52,7 @@ def load_config(holdings_path: str | Path | None = None, dry_run: bool | None = 
 
     return AppConfig(
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen",
         wecom_webhook_url=os.getenv("WECOM_WEBHOOK_URL", "").strip(),
         dry_run=final_dry_run,
         holdings_path=resolved_holdings,
