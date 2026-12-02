@@ -131,6 +131,7 @@ def test_run_weekly_evolution_dry_run_skip_llm(tmp_path: Path, monkeypatch):
         skip_llm=True,
         as_of_date=date(2026, 12, 6),
         history_path=tmp_path / "missing.jsonl",
+        ledger_path=tmp_path / "missing_ledger.csv",
     )
     assert code == 0
     saved = reports_dir / "weekly_evolution_2026-12-06.md"
