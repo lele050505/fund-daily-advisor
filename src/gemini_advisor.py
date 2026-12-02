@@ -21,7 +21,7 @@ from src.portfolio import PortfolioReport
 logger = logging.getLogger(__name__)
 
 MASTER_PROMPT_PATH = PROJECT_ROOT / "prompts" / "master_prompt.md"
-FALLBACK_MODELS: tuple[str, ...] = ("gemini-2.5-pro", "gemini-2.5-flash")
+FALLBACK_MODELS: tuple[str, ...] = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
 _TRANSIENT_OR_MODEL_ERROR_TOKENS: tuple[str, ...] = (
     "503",
     "unavailable",

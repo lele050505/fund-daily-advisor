@@ -79,9 +79,9 @@ def test_generate_daily_advice_falls_back_to_backup_model(monkeypatch):
         run_mode="post_close",
     )
 
-    assert calls == ["gemini-4-hydrogen", "gemini-4-hydrogen", "gemini-2.5-pro"]
+    assert calls == ["gemini-4-hydrogen", "gemini-4-hydrogen", "gemini-3.8-flash"]
     assert sleep_calls == [5]
-    assert "主模型 `gemini-4-hydrogen` 临时高负载不可用，本次已自动切换至 `gemini-2.5-pro` 生成" in result
+    assert "主模型 `gemini-4-hydrogen` 临时高负载不可用，本次已自动切换至 `gemini-3.8-flash` 生成" in result
     assert "备选模型生成成功" in result
     assert "当前为纯数据兜底报告" not in result
 
