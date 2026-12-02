@@ -1,0 +1,111 @@
+name: 每月架构级大体检
+
+on:
+  schedule:
+    # UTC 每月 1 日 12:00 = 北京时间每月 1 日 20:00
+    - cron: "0 12 1 * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "仅试运行并生成月度体检报告，不推送企业微信"
+        required: false
+        default: false
+        type: boolean
+      skip_llm:
+        description: "跳过 Gemini 模型调用（仅生成 30 天策略统计与健康度快照）"
+        required: false
+        default: false
+        type: boolean
+      create_pr:
+        description: "若生成了月度精简重构版 Master Prompt，自动创建 Pull Request 审阅"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  monthly-architecture-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Python 3.11 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: 运行每月架构级大体检
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || 'gemini-2.5-flash' }}
+          WECOM_WEBHOOK_URL: ${{ secrets.WECOM_WEBHOOK_URL }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{ github.event.inputs.skip_llm }}" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --skip-llm"
+          fi
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --dry-run"
+          fi
+          python -m src.monthly_audit $EXTRA_ARGS
+
+      - name: 为月度精简重构版 Master Prompt 自动创建 Pull Request
+        if: github.event.inputs.dry_run != 'true' && github.event.inputs.create_pr != 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REFACTOR_FILE="prompts/master_prompt_monthly_refactor.md"
+          if [ ! -f "$REFACTOR_FILE" ]; then
+            echo "本月无需重构 Master Prompt，跳过创建 PR。"
+            exit 0
+          fi
+          if cmp -s "$REFACTOR_FILE" prompts/master_prompt.md; then
+            echo "重构版与当前生产版一致，跳过创建 PR。"
+            exit 0
+          fi
+
+          MONTH_TAG=$(TZ=Asia/Shanghai date +%Y-%m)
+          BRANCH="evolution/monthly-${MONTH_TAG}"
+          BASE_BRANCH="${{ github.ref_name }}"
+          REPORT_FILE="reports/monthly_audit_${MONTH_TAG}.md"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          cp "$REFACTOR_FILE" prompts/master_prompt.md
+          rm -f "$REFACTOR_FILE"
+          git add prompts/master_prompt.md
+          git commit -m "refactor(prompt): monthly architecture de-bloat (${MONTH_TAG})"
+          git push -f -u origin "$BRANCH"
+
+          PR_TITLE="🏛️ [月度架构大体检] Master Prompt 精简重构提案 (${MONTH_TAG})"
+          if [ -f "$REPORT_FILE" ]; then
+            gh pr create --base "$BASE_BRANCH" --head "$BRANCH" --title "$PR_TITLE" --body-file "$REPORT_FILE" \
+              || gh pr edit "$BRANCH" --title "$PR_TITLE" --body-file "$REPORT_FILE" || true
+          else
+            gh pr create --base "$BASE_BRANCH" --head "$BRANCH" --title "$PR_TITLE" --body "月度架构大体检生成的精简重构提案，请 Review diff 后 Merge。" \
+              || true
+          fi
+
+      - name: 上传月度体检报告为 Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: monthly-audit-${{ github.run_number }}
+          path: |
+            reports/monthly_audit_*.md
+            prompts/master_prompt_monthly_refactor.md
+          if-no-files-found: ignore
+          retention-days: 90

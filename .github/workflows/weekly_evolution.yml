@@ -1,0 +1,122 @@
+name: 每周日系统体检与提示词进化
+
+on:
+  schedule:
+    # UTC 周日 12:00 = 北京时间每周日 20:00
+    - cron: "0 12 * * 0"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "仅试运行并生成周报归档，不推送企业微信"
+        required: false
+        default: false
+        type: boolean
+      skip_llm:
+        description: "跳过 Gemini 模型调用（仅生成本周胜率回溯对照表）"
+        required: false
+        default: false
+        type: boolean
+      create_pr:
+        description: "为新版 Master Prompt 自动创建 Pull Request 审阅（不直接覆盖生产代码）"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  weekly-evolution:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Python 3.11 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: 运行每周日系统体检与提示词进化
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || 'gemini-2.5-flash' }}
+          WECOM_WEBHOOK_URL: ${{ secrets.WECOM_WEBHOOK_URL }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{ github.event.inputs.skip_llm }}" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --skip-llm"
+          fi
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --dry-run"
+          fi
+          python -m src.weekly_evolution $EXTRA_ARGS
+
+      - name: 在主分支持久化回填后的预测账本
+        if: github.event.inputs.dry_run != 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/prediction_ledger.csv || true
+          if [ -n "$(git status --porcelain data/prediction_ledger.csv)" ]; then
+            git commit -m "chore: weekly backfill prediction ledger" || true
+            git push || true
+          fi
+
+      - name: 为新版 Master Prompt 自动创建 Pull Request（不直接覆盖生产分支）
+        if: github.event.inputs.dry_run != 'true' && github.event.inputs.create_pr != 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f prompts/master_prompt_vnext.md ]; then
+            echo "未生成 prompts/master_prompt_vnext.md，跳过创建 PR。"
+            exit 0
+          fi
+          if cmp -s prompts/master_prompt_vnext.md prompts/master_prompt.md; then
+            echo "候选提示词与当前生产版一致，无需创建 PR。"
+            exit 0
+          fi
+
+          TODAY_TAG=$(TZ=Asia/Shanghai date +%Y-%m-%d)
+          BRANCH="evolution/weekly-${TODAY_TAG}"
+          BASE_BRANCH="${{ github.ref_name }}"
+          REPORT_FILE="reports/weekly_evolution_${TODAY_TAG}.md"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          cp prompts/master_prompt_vnext.md prompts/master_prompt.md
+          rm -f prompts/master_prompt_vnext.md
+          git add prompts/master_prompt.md
+          git commit -m "chore(evolution): weekly master_prompt proposal (${TODAY_TAG})"
+          git push -f -u origin "$BRANCH"
+
+          PR_TITLE="🤖 [周度进化] Master Prompt vNext 升级提案 (${TODAY_TAG})"
+          if [ -f "$REPORT_FILE" ]; then
+            gh pr create --base "$BASE_BRANCH" --head "$BRANCH" --title "$PR_TITLE" --body-file "$REPORT_FILE" \
+              || gh pr edit "$BRANCH" --title "$PR_TITLE" --body-file "$REPORT_FILE" || true
+          else
+            gh pr create --base "$BASE_BRANCH" --head "$BRANCH" --title "$PR_TITLE" --body "周度自动进化生成的 Master Prompt 升级提案，请 Review diff 后 Merge。" \
+              || true
+          fi
+
+      - name: 上传周度体检报告与 vNext 提示词为 Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: weekly-evolution-${{ github.run_number }}
+          path: |
+            reports/weekly_evolution_*.md
+            prompts/master_prompt_vnext.md
+            data/prediction_ledger.csv
+          if-no-files-found: ignore
+          retention-days: 30

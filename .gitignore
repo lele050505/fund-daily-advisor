@@ -1,0 +1,19 @@
+# 敏感配置与环境变量
+.env
+
+# Python 虚拟环境与缓存
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# 本地运行产生的报告归档
+reports/*.md
+
+# 系统与编辑器文件
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
