@@ -39,7 +39,7 @@ def test_generate_daily_advice_retries_on_503(monkeypatch):
 
     result = gemini_advisor.generate_daily_advice(
         api_key="AIza-test-key",
-        model="gemini-4-hydrogen",
+        model="gemini-3.8-flash",
         as_of_date="2026-12-02",
         market_data={"summary_text": "市场摘要"},
         news_data={"summary_text": "新闻摘要"},
@@ -47,7 +47,7 @@ def test_generate_daily_advice_retries_on_503(monkeypatch):
         run_mode="post_close",
     )
 
-    assert calls == ["gemini-4-hydrogen", "gemini-4-hydrogen"]
+    assert calls == ["gemini-3.8-flash", "gemini-3.8-flash"]
     assert sleep_calls == [5]
     assert "主模型重试成功报告" in result
     assert "自动切换至" not in result
@@ -62,7 +62,7 @@ def test_generate_daily_advice_falls_back_to_backup_model(monkeypatch):
     class FakeModels:
         def generate_content(self, *, model, contents, config):
             calls.append(model)
-            if model == "gemini-4-hydrogen":
+            if model == "gemini-3.8-flash":
                 raise RuntimeError("503 UNAVAILABLE: high demand")
             return SimpleNamespace(text="### 1. 今日市场定调\n备选模型生成成功。")
 
@@ -71,7 +71,7 @@ def test_generate_daily_advice_falls_back_to_backup_model(monkeypatch):
 
     result = gemini_advisor.generate_daily_advice(
         api_key="AIza-test-key",
-        model="gemini-4-hydrogen",
+        model="gemini-3.8-flash",
         as_of_date="2026-12-02",
         market_data={"summary_text": "市场摘要"},
         news_data={"summary_text": "新闻摘要"},
@@ -79,9 +79,9 @@ def test_generate_daily_advice_falls_back_to_backup_model(monkeypatch):
         run_mode="post_close",
     )
 
-    assert calls == ["gemini-4-hydrogen", "gemini-4-hydrogen", "gemini-3.8-flash"]
+    assert calls == ["gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
     assert sleep_calls == [5]
-    assert "主模型 `gemini-4-hydrogen` 临时高负载不可用，本次已自动切换至 `gemini-3.8-flash` 生成" in result
+    assert "主模型 `gemini-3.8-flash` 临时高负载不可用，本次已自动切换至 `gemini-3.5-flash-lite` 生成" in result
     assert "备选模型生成成功" in result
     assert "当前为纯数据兜底报告" not in result
 
@@ -101,7 +101,7 @@ def test_generate_daily_advice_no_retry_on_invalid_api_key(monkeypatch):
 
     result = gemini_advisor.generate_daily_advice(
         api_key="bad-key",
-        model="gemini-4-hydrogen",
+        model="gemini-3.8-flash",
         as_of_date="2026-12-02",
         market_data={"summary_text": "市场摘要"},
         news_data={"summary_text": "新闻摘要"},
@@ -109,7 +109,7 @@ def test_generate_daily_advice_no_retry_on_invalid_api_key(monkeypatch):
         run_mode="post_close",
     )
 
-    assert calls == ["gemini-4-hydrogen"]
+    assert calls == ["gemini-3.8-flash"]
     assert sleep_calls == []
     assert "当前为纯数据兜底报告" in result
     assert "API_KEY_INVALID" in result

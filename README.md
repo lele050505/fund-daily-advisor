@@ -7,7 +7,7 @@
 2. **场外持仓自动映射赛道 ETF**：支付宝场外基金（如半导体联接、白酒、红利低波等）自动匹配对应赛道标杆 ETF，或通过 `holdings.csv` 中的 `track_etf` 列手动指定，实现“场外持仓也能直接穿透看 ETF 聪明钱流向”。
 3. **全球实时热点聚合**：抓取财联社全球电报、东方财富快讯及国际财经 RSS（CNBC）。
 4. **个人支付宝持仓盈亏精算**：严格按支付宝 **15:00 前/后 T+1 净值确认规则**、申购费率、多笔加减仓合并计算真实份额、持仓成本、当前市值、盈亏与仓位占比；自动标记 **持有不满 7 天（1.5% 惩罚性赎回费）** 警告。
-5. **FOF 6-Stage 量化投研 + 双轨输出 & 企业微信推送**：调用 `gemini-4-hydrogen` 严格按“昨日纠偏 → 市场四态定调 → 五维风险雷达/动态移动止盈 → 80分机会与红蓝对抗 → 交易费率过滤”推演，输出人类可读战报 + 自动化解析 JSON（高危警报自动触发微信强提醒），并按 UTF-8 字节安全分段推送到企业微信群。
+5. **FOF 6-Stage 量化投研 + 双轨输出 & 企业微信推送**：调用 `gemini-3.8-flash` 严格按“昨日纠偏 → 市场四态定调 → 五维风险雷达/动态移动止盈 → 80分机会与红蓝对抗 → 交易费率过滤”推演，输出人类可读战报 + 自动化解析 JSON（高危警报自动触发微信强提醒），并按 UTF-8 字节安全分段推送到企业微信群。
 
 > **重要现实说明**：由于监管限制，支付宝等场外公募基金仅在季报披露真实申赎份额，全市场不存在每日单只场外基金资金净流入接口。本项目采用行业通行的 **“全市场场内 ETF + 行业板块主力资金流 + 开放式基金强势榜”** 映射资金方向。所有 AI 建议仅供投研辅助，不构成绝对投资承诺。
 
@@ -69,7 +69,7 @@ fund_code,fund_name,buy_date,after_15,amount,fee_rate,action,track_etf
    - `GEMINI_API_KEY`：粘贴你的 Gemini API Key（必填）
    - `PUSHPLUS_TOKEN`：粘贴你的 PushPlus 个人微信 Token（个人微信直推必填）
    - `WECOM_WEBHOOK_URL`：*可选*，如需企业微信群同步推送可填
-   - `GEMINI_MODEL`：可选，不填默认使用 `gemini-4-hydrogen`
+   - `GEMINI_MODEL`：可选，不填默认使用 `gemini-3.8-flash`
 3. **开启 Actions 自动创建 PR 权限**（用于每周日 20:00 自动提交提示词进化 PR）：
    - 进入仓库 **Settings** → **Actions** → **General** → 底部 **Workflow permissions** → 勾选 **Read and write permissions** 与 **Allow GitHub Actions to create and approve pull requests** → 点击 **Save**。
 
