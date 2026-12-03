@@ -345,6 +345,53 @@ def load_master_prompt() -> str:
     return SYSTEM_INSTRUCTION
 
 
+def call_gemini_with_fallback(
+    api_key: str,
+    model: str,
+    prompt: str,
+    system_instruction: str,
+    temperature: float = 0.35,
+    client_factory: Any | None = None,
+) -> tuple[str, str]:
+    """统一封装 Gemini 调用：主模型遇 503/429 重试 1 次，失败后平滑降级至 FALLBACK_MODELS。
+    返回 (response_text, actual_used_model)。
+    """
+    factory = client_factory or genai.Client
+    candidate_models = [model] + [m for m in FALLBACK_MODELS if m != model]
+    client = factory(api_key=api_key)
+    last_exc: Exception | None = None
+
+    for idx, candidate_model in enumerate(candidate_models):
+        # 仅主模型在遇到瞬时错误时等待 5 秒后重试 1 次，备选模型各尝试 1 次
+        max_attempts = 2 if idx == 0 else 1
+        for attempt in range(max_attempts):
+            try:
+                response = client.models.generate_content(
+                    model=candidate_model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        temperature=temperature,
+                    ),
+                )
+                text = (response.text or "").strip()
+                if not text:
+                    raise ValueError(f"模型 {candidate_model} 返回空内容")
+                return text, candidate_model
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if not _is_transient_or_model_error(exc):
+                    raise
+                if idx == 0 and attempt + 1 < max_attempts:
+                    logger.warning("调用主模型 %s 遇到瞬时错误，5 秒后重试: %s", candidate_model, exc)
+                    time.sleep(5)
+                else:
+                    logger.warning("调用模型 %s 失败，尝试切换备选模型: %s", candidate_model, exc)
+
+    assert last_exc is not None
+    raise last_exc
+
+
 def generate_daily_advice(
     api_key: str,
     model: str,
@@ -396,14 +443,29 @@ def generate_daily_advice(
         entry_gate=entry_gate,
         yesterday_review=yesterday_review,
     )
-    candidate_models = [model] + [m for m in FALLBACK_MODELS if m != model]
     system_instruction = load_master_prompt()
-    last_exc: Exception | None = None
 
     try:
-        client = genai.Client(api_key=api_key)
+        text, used_model = call_gemini_with_fallback(
+            api_key=api_key,
+            model=model,
+            prompt=prompt,
+            system_instruction=system_instruction,
+            temperature=0.35,
+            client_factory=genai.Client,
+        )
+        if used_model == model:
+            raw_md = f"# 每日支付宝基金{mode_title}简报（{as_of_date}）\n\n{text}"
+        else:
+            raw_md = (
+                f"# 每日支付宝基金{mode_title}简报（{as_of_date}）\n\n"
+                f"> 说明：主模型 `{model}` 临时高负载不可用，本次已自动切换至 `{used_model}` 生成。\n\n"
+                f"{text}"
+            )
+        logger.info("Gemini 研报生成成功（实际模型: %s）", used_model)
+        return apply_fee_protection_guard(raw_md, portfolio_report, entry_gate=entry_gate)
     except Exception as exc:  # noqa: BLE001
-        logger.error("初始化 Gemini 客户端失败，自动回退纯数据报告: %s", exc)
+        logger.error("调用 Gemini API 失败，自动回退纯数据报告: %s", exc)
         raw_md = build_fallback_markdown(
             as_of_date,
             market_summary,
@@ -413,58 +475,3 @@ def generate_daily_advice(
             entry_gate=entry_gate,
         )
         return apply_fee_protection_guard(raw_md, portfolio_report, entry_gate=entry_gate)
-
-    for idx, candidate_model in enumerate(candidate_models):
-        # 仅主模型在遇到瞬时错误时等待 5 秒后重试 1 次，备选模型各尝试 1 次
-        max_attempts = 2 if idx == 0 else 1
-        should_abort = False
-
-        for attempt in range(max_attempts):
-            try:
-                response = client.models.generate_content(
-                    model=candidate_model,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_instruction,
-                        temperature=0.35,
-                    ),
-                )
-                text = (response.text or "").strip()
-                if not text:
-                    raise ValueError("Gemini 返回空内容")
-
-                used_model = candidate_model
-                if used_model == model:
-                    raw_md = f"# 每日支付宝基金{mode_title}简报（{as_of_date}）\n\n{text}"
-                else:
-                    raw_md = (
-                        f"# 每日支付宝基金{mode_title}简报（{as_of_date}）\n\n"
-                        f"> 说明：主模型 `{model}` 临时高负载不可用，本次已自动切换至 `{used_model}` 生成。\n\n"
-                        f"{text}"
-                    )
-                logger.info("Gemini 研报生成成功（实际模型: %s）", used_model)
-                return apply_fee_protection_guard(raw_md, portfolio_report, entry_gate=entry_gate)
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
-                if not _is_transient_or_model_error(exc):
-                    should_abort = True
-                    break
-                if idx == 0 and attempt + 1 < max_attempts:
-                    logger.warning("调用主模型 %s 遇到瞬时错误，5 秒后重试: %s", candidate_model, exc)
-                    time.sleep(5)
-                else:
-                    logger.warning("调用模型 %s 失败，尝试切换备选模型: %s", candidate_model, exc)
-
-        if should_abort:
-            break
-
-    logger.error("调用 Gemini API 失败，自动回退纯数据报告: %s", last_exc)
-    raw_md = build_fallback_markdown(
-        as_of_date,
-        market_summary,
-        news_summary,
-        portfolio_report,
-        reason=f"Gemini API 调用失败: {last_exc}",
-        entry_gate=entry_gate,
-    )
-    return apply_fee_protection_guard(raw_md, portfolio_report, entry_gate=entry_gate)

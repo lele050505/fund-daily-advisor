@@ -18,7 +18,7 @@ from google import genai
 from google.genai import types
 
 from src.config import PROJECT_ROOT, load_config
-from src.gemini_advisor import MASTER_PROMPT_PATH, load_master_prompt
+from src.gemini_advisor import MASTER_PROMPT_PATH, call_gemini_with_fallback, load_master_prompt
 from src.prediction_ledger import DEFAULT_LEDGER_PATH, _load_rows, backfill_ledger
 from src.wecom_notifier import notify_all
 from src.weekly_evolution import CURRENT_THRESHOLDS_SUMMARY, extract_vnext_prompt
@@ -40,6 +40,7 @@ MONTHLY_AUDIT_SYSTEM_INSTRUCTION = """# Role
 1. **30天策略效能与市场状态适应度**：评估过去 30 天不同市场状态（进攻态/轮动态/防守态/冰点恐慌态）的真实胜率与平均 T+3 收益，诊断空仓/观望率是否过低（过度交易）或过高（错失主升浪），检查 80 分门槛及移动止盈参数是否发生参数漂移。
 2. **提示词膨胀与规则冲突诊断**：审查当前 Master Prompt 是否因多轮周度打补丁出现字数膨胀（>2500字亮黄灯）、规则自相矛盾或执行优先级模糊，提出精简合并（De-bloating）方案。
 3. **数据源与代码健康度审计**：结合模块行数统计与接口依赖，指出最脆弱的 1~2 个数据源或模块耦合风险（如单一爬虫接口限流风险），给出高 ROI 的架构级重构方案。
+4. **数据边界铁律**：严禁在重构版 `Master Prompt` 中新增上游 Python 脚本未采集的指标（如 20 日均量倍数、ETF 实时溢价率、主动基金重仓股加权偏差）；所有阈值必须与 `CURRENT_THRESHOLDS_SUMMARY` 严格一致。
 
 # Output Format（严格按以下四部分输出）
 ## 1. 30天策略效能与市场状态适应度体检
@@ -227,18 +228,15 @@ def run_monthly_audit(
     else:
         prompt = build_monthly_audit_prompt(month_label, ledger_analytics, health_snapshot, current_prompt)
         try:
-            client = genai.Client(api_key=config.gemini_api_key)
-            response = client.models.generate_content(
+            text, used_model = call_gemini_with_fallback(
+                api_key=config.gemini_api_key,
                 model=config.gemini_model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=MONTHLY_AUDIT_SYSTEM_INSTRUCTION,
-                    temperature=0.3,
-                ),
+                prompt=prompt,
+                system_instruction=MONTHLY_AUDIT_SYSTEM_INSTRUCTION,
+                temperature=0.3,
+                client_factory=genai.Client,
             )
-            text = (response.text or "").strip()
-            if not text:
-                raise ValueError("Gemini 月度体检返回空内容")
+            logger.info("月度架构大体检报告生成成功（实际模型: %s）", used_model)
             report_md = f"# 月度量化系统架构级大体检报告（{month_label}）\n\n{text}"
 
             refactored = extract_vnext_prompt(report_md)

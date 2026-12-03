@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from datetime import date
+from pathlib import Path
 
 import pandas as pd
 
 from src.etf_benchmark import BenchmarkETFMetric, collect_benchmark_etf_flows, evaluate_entry_signals
 from src.gemini_advisor import apply_fee_protection_guard, enforce_python_alert_floor
 from src.market_flow import compute_data_health
-from src.portfolio import PortfolioReport, PositionSummary
+from src.portfolio import PortfolioReport, PositionSummary, calculate_portfolio
 
 
 def test_negative_news_polarity_blocks_entry():
@@ -181,3 +182,151 @@ def test_enforce_python_alert_floor_overrides_green_on_trailing_stop():
     )
     assert lvl == "ORANGE"
     assert urgent_cnt >= 1
+
+
+def test_confirmed_nav_overrides_intraday_estimate_in_portfolio(tmp_path: Path):
+    """今日确认净值已公布时，晚间核算必须优先使用真实净值而非盘中估值。"""
+    csv_file = tmp_path / "holdings.csv"
+    csv_file.write_text(
+        "fund_code,fund_name,buy_date,after_15,amount,fee_rate,action\n"
+        "005827,易方达蓝筹精选混合,2026-11-20,0,1000,0.0,buy\n",
+        encoding="utf-8",
+    )
+    nav_df = pd.DataFrame(
+        {
+            "nav_date": ["2026-11-20", "2026-12-02"],
+            "nav": [1.0000, 1.1200],
+        }
+    )
+    fake_rt = {"fund_code": "005827", "gsz": 1.0500, "gszzl": -5.0, "gztime": "2026-12-02 15:00", "dwjz": 1.10, "jzrq": "2026-12-01"}
+
+    report = calculate_portfolio(
+        csv_file,
+        as_of_date=date(2026, 12, 2),
+        nav_provider=lambda _c: nav_df,
+        realtime_provider=lambda _c: fake_rt,
+    )
+    pos = report.positions[0]
+    assert pos.price_source == "最新确认净值"
+    assert pos.current_price == 1.12
+    assert pos.pnl_pct == 12.0
+
+
+def test_real_peak_return_not_distorted_by_averaging_down(tmp_path: Path):
+    """先高位买再低位补仓时，真实组合峰值收益率按逐日持仓重算，不会误触发移动止盈。"""
+    csv_file = tmp_path / "holdings.csv"
+    csv_file.write_text(
+        "\n".join(
+            [
+                "fund_code,fund_name,buy_date,after_15,amount,fee_rate,action",
+                # 11-20 @1.08 买 1080元 -> 1000份；此时哪怕 11-20 是高位，组合当时峰值=0%
+                "007301,测试半导体联接C,2026-11-20,0,1080,0.0,buy",
+                # 11-25 @0.90 补仓 900元 -> 1000份；平均成本被拉低到 0.99，总成本1980，总份额2000
+                "007301,测试半导体联接C,2026-11-25,0,900,0.0,buy",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    # 11-20=1.08, 11-25=0.90, 12-02=1.00 -> 当前总市值2000, 真实盈利+1.01%; 旧算法误用 1.08/0.99-1=+9.09%(且若曾1.10则直接>=10%误报止盈)
+    nav_df = pd.DataFrame(
+        {
+            "nav_date": ["2026-11-20", "2026-11-25", "2026-12-02"],
+            "nav": [1.1000, 0.9000, 1.0000],
+        }
+    )
+    report = calculate_portfolio(
+        csv_file,
+        as_of_date=date(2026, 12, 2),
+        nav_provider=lambda _c: nav_df,
+        realtime_provider=lambda _c: None,
+    )
+    pos = report.positions[0]
+    assert pos.peak_return_pct < 10.0
+    assert pos.trailing_stop_triggered is False
+
+
+def test_cash_fund_exempt_from_7d_penalty_lock(tmp_path: Path):
+    """货币基金持有不足 7 天不应触发 LOCKED_7D 或 1.5% 惩罚性赎回费。"""
+    csv_file = tmp_path / "holdings.csv"
+    csv_file.write_text(
+        "fund_code,fund_name,buy_date,after_15,amount,fee_rate,action\n"
+        "000198,天弘余额宝货币A,2026-11-30,0,5000,0.0,buy\n",
+        encoding="utf-8",
+    )
+    nav_df = pd.DataFrame({"nav_date": ["2026-11-30", "2026-12-02"], "nav": [1.0, 1.0001]})
+    report = calculate_portfolio(
+        csv_file,
+        as_of_date=date(2026, 12, 2),
+        nav_provider=lambda _c: nav_df,
+        realtime_provider=lambda _c: None,
+    )
+    pos = report.positions[0]
+    assert pos.fee_guard_status == "UNLOCKED"
+    assert pos.penalty_fee_yuan == 0.0
+    assert pos.short_hold_warning is False
+    assert "免惩罚费" in pos.estimated_redemption_fee
+
+
+def test_post_close_ledger_eliminates_lookahead_and_supports_sz_etf(tmp_path: Path):
+    """post_close 账本应以次日收盘为成交基准、+0.10%扣费不判盈利，且 159xxx 自动走 sz 前缀。"""
+    from src.prediction_ledger import backfill_ledger, record_prediction, _load_rows
+
+    ledger_path = tmp_path / "ledger.csv"
+    record_prediction(
+        ledger_path,
+        pred_date="2026-12-01",
+        run_mode="post_close",
+        market_regime="轮动态",
+        alert_level="GREEN",
+        signal_type="BUY",
+        target_name="创业板ETF",
+        target_etf_code="159915",
+        ai_score=84,
+    )
+    seen_symbols: list[str] = []
+
+    def fake_hist(sym: str) -> pd.DataFrame:
+        seen_symbols.append(sym)
+        return pd.DataFrame(
+            {
+                "date": ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-07"],
+                # 若错用 12-01(1.00) 为基准则 T+3 会算出 +10.00% 虚高盈利；实际 12-02 才成交(2.000)，12-07 为 2.002 (+0.10%)
+                "close": [1.000, 2.000, 2.001, 2.001, 2.002],
+            }
+        )
+
+    backfill_ledger(ledger_path, hist_provider=fake_hist)
+    assert seen_symbols == ["sz159915"]
+    rows = _load_rows(ledger_path)
+    assert rows[0]["base_close"] == "2.0000"
+    assert rows[0]["ret_3d_pct"] == "+0.10"
+    assert rows[0]["outcome"] == "微幅平盘(扣费打平)"
+    assert rows[0]["status"] == "SETTLED"
+
+
+def test_call_gemini_with_fallback_shared_by_evolution(monkeypatch):
+    """公共 call_gemini_with_fallback 在 503 下应自动重试并平滑降级至 gemini-3.5-flash-lite。"""
+    from types import SimpleNamespace
+    from src import gemini_advisor
+
+    calls: list[str] = []
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            calls.append(model)
+            if model in {"gemini-3.8-flash"}:
+                raise RuntimeError("503 UNAVAILABLE")
+            return SimpleNamespace(text="降级生成成功")
+
+    monkeypatch.setattr(gemini_advisor.time, "sleep", lambda _s: None)
+    text, used_model = gemini_advisor.call_gemini_with_fallback(
+        api_key="fake-key",
+        model="gemini-3.8-flash",
+        prompt="test",
+        system_instruction="sys",
+        client_factory=lambda api_key: SimpleNamespace(models=FakeModels()),
+    )
+    assert calls == ["gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+    assert used_model == "gemini-3.5-flash-lite"
+    assert text == "降级生成成功"
+

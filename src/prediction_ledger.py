@@ -110,15 +110,34 @@ def record_prediction(
     _save_rows(ledger_path, rows)
 
 
+# 场外基金最小摩擦成本门槛（%）：BUY 信号需跑赢申赎成本才算真实盈利
+MIN_NET_PROFIT_PCT = 0.25
+
+
+def _infer_sina_etf_symbol(code: str) -> str:
+    """根据 6 位 ETF 代码前缀自动推断上交所(sh)或深交所(sz)新浪代码。"""
+    clean = str(code or "510300").strip().zfill(6)
+    spec = BENCHMARK_ETF_MAP.get(clean)
+    if spec:
+        return spec.sina_symbol
+    if clean.startswith(("15", "16", "18")):
+        return f"sz{clean}"
+    return f"sh{clean}"
+
+
 def _judge_outcome(signal_type: str, ret_1d: float | None, ret_3d: float | None) -> str:
-    """根据信号类型与后续实际涨跌幅判定客观胜负结果。"""
+    """扣减交易摩擦成本后的客观胜负判定，防止微涨亏手续费虚增胜率。"""
     ref_ret = ret_3d if ret_3d is not None else ret_1d
     if ref_ret is None:
         return "待回填"
 
     sig = signal_type.upper()
     if sig == "BUY":
-        return "买入盈利" if ref_ret > 0 else "买入亏损"
+        if ref_ret >= MIN_NET_PROFIT_PCT:
+            return "买入盈利"
+        if ref_ret > -MIN_NET_PROFIT_PCT:
+            return "微幅平盘(扣费打平)"
+        return "买入亏损"
     if sig == "ALERT":
         if ref_ret < 0:
             return "成功避险"
@@ -130,9 +149,14 @@ def _judge_outcome(signal_type: str, ret_1d: float | None, ret_3d: float | None)
 
 
 def _compute_forward_metrics(
-    df: pd.DataFrame, pred_date: str
+    df: pd.DataFrame,
+    pred_date: str,
+    run_mode: str = "pre_close",
 ) -> tuple[float | None, float | None, float | None]:
-    """基于日线行情计算基准收盘价、T+1 涨跌幅(%) 与 T+3 涨跌幅(%)。"""
+    """区分盘中/盘后成交基准日，消除 post_close 前视偏差：
+    - pre_close (14:25)：按 pred_date 当日收盘成交，评估其后 T+1 / T+3 收益；
+    - post_close (21:00)：最早按 pred_date 后首个交易日收盘成交，评估成交后的 T+1 / T+3 收益。
+    """
     if df is None or df.empty or "date" not in df.columns or "close" not in df.columns:
         return None, None, None
 
@@ -141,13 +165,21 @@ def _compute_forward_metrics(
     work["_c"] = pd.to_numeric(work["close"], errors="coerce")
     work = work.dropna(subset=["_d", "_c"]).sort_values("_d").reset_index(drop=True)
 
-    base_rows = work[work["_d"] <= pred_date]
-    reached_rows = work[work["_d"] >= pred_date]
-    after_rows = work[work["_d"] > pred_date]
-    if base_rows.empty or reached_rows.empty:
-        return None, None, None
+    if run_mode == "post_close":
+        exec_rows = work[work["_d"] > pred_date]
+        if exec_rows.empty:
+            return None, None, None
+        base_date = str(exec_rows.iloc[0]["_d"])
+        base_close = float(exec_rows.iloc[0]["_c"])
+        after_rows = work[work["_d"] > base_date]
+    else:
+        base_rows = work[work["_d"] <= pred_date]
+        reached_rows = work[work["_d"] >= pred_date]
+        if base_rows.empty or reached_rows.empty:
+            return None, None, None
+        base_close = float(base_rows.iloc[-1]["_c"])
+        after_rows = work[work["_d"] > pred_date]
 
-    base_close = float(base_rows.iloc[-1]["_c"])
     if base_close <= 0:
         return None, None, None
 
@@ -181,8 +213,7 @@ def backfill_ledger(
             continue
 
         code = str(row["target_etf_code"] or "510300").zfill(6)
-        spec = BENCHMARK_ETF_MAP.get(code)
-        sina_symbol = spec.sina_symbol if spec else f"sh{code}"
+        sina_symbol = _infer_sina_etf_symbol(code)
 
         if sina_symbol not in hist_cache:
             try:
@@ -191,7 +222,11 @@ def backfill_ledger(
                 logger.warning("回填账本获取 ETF %s 行情失败: %s", code, exc)
                 hist_cache[sina_symbol] = pd.DataFrame()
 
-        base_close, ret_1d, ret_3d = _compute_forward_metrics(hist_cache[sina_symbol], row["date"])
+        base_close, ret_1d, ret_3d = _compute_forward_metrics(
+            hist_cache[sina_symbol],
+            row["date"],
+            run_mode=row.get("run_mode", "pre_close"),
+        )
         if base_close is None:
             continue
 

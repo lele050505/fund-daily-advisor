@@ -61,13 +61,13 @@ def test_record_and_incremental_backfill_t1_to_t3(tmp_path: Path):
         return pd.DataFrame({"date": ["2026-11-30", "2026-12-01"], "close": [2.00, 1.98]})
 
     updated1 = backfill_ledger(ledger_path, hist_provider=hist_day1)
-    assert updated1 == 2  # 11-30 和 12-01 更新了基准价/T+1，12-02 暂无当日以后行情
+    assert updated1 == 1  # 11-30(pre_close) 更新 T+1；12-01(post_close) 需等待次日收盘方可成交
 
     dev_text = format_yesterday_deviation(ledger_path, "2026-12-02")
     assert dev_text is not None
     assert "实际T+1涨跌=+2.00%" in dev_text or "2026-12-01" in dev_text
 
-    # 第二阶段：行情更新到 2026-12-04（11-30 与 12-01 均满 T+3 应变为 SETTLED）
+    # 第二阶段：行情更新到 2026-12-07（11-30 与 12-01 post_close 均满成交后 T+3 应变为 SETTLED）
     def hist_day4(sym: str) -> pd.DataFrame:
         if sym == "sh512010":
             return pd.DataFrame(
@@ -79,8 +79,8 @@ def test_record_and_incremental_backfill_t1_to_t3(tmp_path: Path):
         if sym == "sh512480":
             return pd.DataFrame(
                 {
-                    "date": ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"],
-                    "close": [2.00, 1.96, 1.94, 1.90],  # T+3 -5% -> 成功避险
+                    "date": ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-07"],
+                    "close": [2.00, 1.96, 1.94, 1.90, 1.85],  # post_close 按12-02收盘1.96成交，T+3(12-07) -5.61% -> 成功避险
                 }
             )
         return pd.DataFrame(

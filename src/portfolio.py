@@ -201,6 +201,56 @@ def _infer_fund_company(fund_name: str) -> str:
     return "待核实"
 
 
+def _is_penalty_free_cash_fund(fund_name: str) -> bool:
+    """识别无 7 天 1.5% 惩罚性赎回费的货币/现金管理类基金。"""
+    name = (fund_name or "").strip()
+    return any(kw in name for kw in ("货币", "现金", "余额宝", "添利", "天天宝"))
+
+
+def _resolve_current_price(
+    today_str: str,
+    latest_nav: float,
+    latest_nav_date: str,
+    realtime: dict[str, Any] | None,
+) -> tuple[float, str, float | None]:
+    """净值优先级铁律：今日真实收盘净值已公布时绝对优先，绝不用盘中假估值覆盖。"""
+    if latest_nav_date >= today_str:
+        return latest_nav, "最新确认净值", None
+    if realtime and realtime.get("gztime", "").startswith(today_str):
+        return float(realtime["gsz"]), "盘中估值", float(realtime["gszzl"])
+    if realtime and latest_nav_date < today_str:
+        return float(realtime["gsz"]), "盘中估值", float(realtime["gszzl"])
+    return latest_nav, "最新确认净值", None
+
+
+def _compute_real_peak_return_pct(
+    lots: list[dict[str, Any]],
+    nav_df: pd.DataFrame,
+    current_price: float,
+    current_pnl_pct: float,
+) -> tuple[float, float]:
+    """按每日真实已确认持仓批次重算历史组合浮盈曲线，杜绝补仓伪造虚假峰值。"""
+    if not lots or nav_df.empty:
+        return round(current_pnl_pct, 2), 0.0
+
+    earliest_confirm = min(l["confirm_date"] for l in lots)
+    sub_df = nav_df[nav_df["nav_date"] >= earliest_confirm]
+    peak_ret = round(current_pnl_pct, 2)
+
+    for _, row in sub_df.iterrows():
+        d_str = str(row["nav_date"])
+        nav_val = float(row["nav"])
+        active_shares = sum(l["shares"] for l in lots if l["confirm_date"] <= d_str)
+        active_cost = sum(l["cost"] for l in lots if l["confirm_date"] <= d_str)
+        if active_shares > 1e-6 and active_cost > 0:
+            day_ret = round(((active_shares * nav_val - active_cost) / active_cost) * 100.0, 2)
+            if day_ret > peak_ret:
+                peak_ret = day_ret
+
+    drawdown = round(max(0.0, peak_ret - current_pnl_pct), 2)
+    return peak_ret, drawdown
+
+
 def _infer_fund_type(fund_name: str) -> str:
     """根据基金名称推断基金类型标签。"""
     upper_name = (fund_name or "").upper()
@@ -399,19 +449,10 @@ def calculate_portfolio(
             latest_nav = realtime["dwjz"] if realtime else 1.0
             latest_nav_date = realtime["jzrq"] if realtime else today_str
 
-        # 优先采用今日尚未收录于历史净值里的盘中实时估值
-        if realtime and realtime.get("gztime", "").startswith(today_str):
-            current_price = float(realtime["gsz"])
-            price_source = "盘中估值"
-            estimate_pct = float(realtime["gszzl"])
-        elif realtime and latest_nav_date < today_str:
-            current_price = float(realtime["gsz"])
-            price_source = "盘中估值"
-            estimate_pct = float(realtime["gszzl"])
-        else:
-            current_price = latest_nav
-            price_source = "最新确认净值"
-            estimate_pct = None
+        # 优先采用真实确认净值；仅当今日净值尚未公布时采用盘中实时估值
+        current_price, price_source, estimate_pct = _resolve_current_price(
+            today_str, latest_nav, latest_nav_date, realtime
+        )
 
         market_value = total_shares * current_price
         pnl_amount = market_value - total_cost
@@ -443,8 +484,13 @@ def calculate_portfolio(
             unlock_date = ""
             penalty_fee_yuan = 0.0
 
+        is_cash_fund = _is_penalty_free_cash_fund(fund_name)
         if not has_confirmed:
             fee_guard_status = "PENDING"
+        elif is_cash_fund:
+            fee_guard_status = "UNLOCKED"
+            unlock_date = ""
+            penalty_fee_yuan = 0.0
         elif free_redeem_ratio <= 0.0:
             fee_guard_status = "LOCKED_7D"
         elif free_redeem_ratio < 99.99:
@@ -452,23 +498,25 @@ def calculate_portfolio(
         else:
             fee_guard_status = "UNLOCKED"
 
-        short_hold_warning = has_confirmed and min_hold_days < 7
+        short_hold_warning = has_confirmed and min_hold_days < 7 and (not is_cash_fund)
         fund_type = _infer_fund_type(fund_name)
         fund_company = _infer_fund_company(fund_name)
-        estimated_redemption_fee = _estimate_redemption_fee(
-            fund_name, min_hold_days, max_hold_days, free_redeem_ratio, has_confirmed
+        estimated_redemption_fee = (
+            "0.00%（货币基金免惩罚费）"
+            if (has_confirmed and is_cash_fund)
+            else _estimate_redemption_fee(
+                fund_name, min_hold_days, max_hold_days, free_redeem_ratio, has_confirmed
+            )
         )
 
-        # 计算持有期最高收益率与相对最高点回撤（动态移动止盈雷达）
-        peak_return_pct = round(pnl_pct, 2)
-        drawdown_from_peak_pct = 0.0
-        if has_confirmed and avg_cost_nav > 0:
-            earliest_confirm = min(l["confirm_date"] for l in lots)
-            since_navs = nav_df[nav_df["nav_date"] >= earliest_confirm]["nav"].tolist() if not nav_df.empty else []
-            peak_nav = max([current_price] + [float(v) for v in since_navs])
-            calc_peak_ret = round(((peak_nav / avg_cost_nav) - 1.0) * 100.0, 2)
-            peak_return_pct = max(peak_return_pct, calc_peak_ret)
-            drawdown_from_peak_pct = round(max(0.0, peak_return_pct - pnl_pct), 2)
+        # 计算持有期真实组合最高收益率与相对最高点回撤（动态移动止盈雷达）
+        if has_confirmed:
+            peak_return_pct, drawdown_from_peak_pct = _compute_real_peak_return_pct(
+                lots, nav_df, current_price, pnl_pct
+            )
+        else:
+            peak_return_pct = round(pnl_pct, 2)
+            drawdown_from_peak_pct = 0.0
         trailing_stop_triggered = has_confirmed and peak_return_pct >= 10.0 and drawdown_from_peak_pct >= 3.5
 
         explicit_etf = next((str(x).strip() for x in group.get("track_etf", []) if str(x).strip()), None)

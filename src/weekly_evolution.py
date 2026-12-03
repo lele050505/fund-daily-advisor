@@ -18,7 +18,7 @@ from google.genai import types
 
 from src.config import PROJECT_ROOT, load_config
 from src.etf_benchmark import BENCHMARK_ETF_MAP, map_fund_to_benchmark_etf
-from src.gemini_advisor import load_master_prompt
+from src.gemini_advisor import call_gemini_with_fallback, load_master_prompt
 from src.prediction_ledger import DEFAULT_LEDGER_PATH, backfill_ledger, format_weekly_ledger_markdown
 from src.wecom_notifier import notify_all
 
@@ -34,11 +34,12 @@ DEFAULT_VNEXT_PATH = PROJECT_ROOT / "prompts" / "master_prompt_vnext.md"
 
 HistProvider = Callable[[str], pd.DataFrame]
 
-# 当前系统核心参数阈值快照（供进化审计对比微调幅度 ±15%）
+# 当前系统核心参数阈值快照（与上游 Python 代码单一数据源严格对齐，供进化审计对比微调幅度 ±15%）
 CURRENT_THRESHOLDS_SUMMARY = (
-    "买入及格线=80分，移动止盈触发阈值=持有期最高收益>=10%且回撤>=3.5%，"
-    "短期涨幅透支拦截阈值=1日>=3.0%或5日>=10.0%或20日>=20.0%，"
-    "资金连续净流入天数>=3天，7天惩罚性赎回费红线=1.5%"
+    "买入及格线=80分（资金40+正向热点30+位置安全30），"
+    "移动止盈触发阈值=持有期真实组合最高收益>=10%且回撤>=3.5%，"
+    "短期涨幅透支拦截阈值=1日>=3.0%或5日>=8.0%或20日>=18.0%，"
+    "资金连续净流入天数>=3天，7天惩罚性赎回费红线=1.5%（货币基金豁免）"
 )
 
 EVOLUTION_SYSTEM_INSTRUCTION = """# Role
@@ -55,6 +56,7 @@ EVOLUTION_SYSTEM_INSTRUCTION = """# Role
 针对第一步找出的盲区，对当前 Master Prompt 进行精准修改：
 - **增删条款**：明确写出【新增哪条过滤规则】、【修改哪项打分权重】或【删除哪条冗余限制】。
 - **防过拟合铁律**：单次周度迭代对核心阈值（如及格分数线、回撤比例）的微调幅度不得超过 ±15%，严禁因为某一周的极端行情而彻底推翻底层逻辑。
+- **数据边界铁律**：严禁在生成的 `Master Prompt` 中新增上游 Python 脚本未采集的指标（如 20 日均量倍数、ETF 实时溢价率、主动基金重仓股加权偏差）；所有量化阈值必须与 `CURRENT_THRESHOLDS_SUMMARY` 严格一致。
 
 ## 第三步：数据维度与代码工程升级提案
 站在量化工程角度，指出当前系统最缺失的 **1 个外部数据特征** 或 **1 个 Python 逻辑漏洞**（例如：“建议在抓数脚本中增加北向资金/融券余额变化”或“场外联接基金估值偏差过大时应改用指数实时涨跌幅替代”），并直接写出可直接合入仓库的 Python 函数代码。
@@ -282,18 +284,15 @@ def run_weekly_evolution(
     else:
         prompt = build_evolution_prompt(week_range, perf_table, current_prompt)
         try:
-            client = genai.Client(api_key=config.gemini_api_key)
-            response = client.models.generate_content(
+            text, used_model = call_gemini_with_fallback(
+                api_key=config.gemini_api_key,
                 model=config.gemini_model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=EVOLUTION_SYSTEM_INSTRUCTION,
-                    temperature=0.3,
-                ),
+                prompt=prompt,
+                system_instruction=EVOLUTION_SYSTEM_INSTRUCTION,
+                temperature=0.3,
+                client_factory=genai.Client,
             )
-            text = (response.text or "").strip()
-            if not text:
-                raise ValueError("Gemini 周度进化返回空内容")
+            logger.info("周度进化报告生成成功（实际模型: %s）", used_model)
             report_md = f"# 每周量化投研系统体检与进化报告（{week_range}）\n\n{text}"
 
             vnext = extract_vnext_prompt(report_md)
