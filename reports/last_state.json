@@ -1,7 +1,7 @@
 {
   "date": "2026-12-04",
-  "market_regime": "防守态",
-  "max_position_pct": 30,
+  "market_regime": "轮动态",
+  "max_position_pct": 50,
   "highest_alert_level": "GREEN",
   "urgent_actions_count": 0,
   "top_buy_candidate": {
