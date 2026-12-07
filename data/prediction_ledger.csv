@@ -3,3 +3,4 @@ date,run_mode,market_regime,alert_level,signal_type,target_name,target_etf_code,
 2026-12-03,pre_close,轮动态,GREEN,WAIT,无,510300,75,4.1290,-1.19,,观望合理,PENDING
 2026-12-04,post_close,轮动态,GREEN,WAIT,无,510300,75,,,,待回填,PENDING
 2026-12-04,pre_close,防守态,GREEN,WAIT,无,510300,72,4.0800,,,待回填,PENDING
+2026-12-07,pre_close,防守态,ORANGE,ALERT,沪深300基准,510300,0,,,,待回填,PENDING
