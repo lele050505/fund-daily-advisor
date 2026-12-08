@@ -1,15 +1,13 @@
 name: 每周日系统体检与提示词进化
 
 on:
-  schedule:
-    # UTC 周日 12:00 = 北京时间每周日 20:00
-    - cron: "0 12 * * 0"
+  # 已停用 GitHub 定时自动触发与微信推送，改为由本地 Antigravity Automation 驱动
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "仅试运行并生成周报归档，不推送企业微信"
+        description: "仅试运行并生成周报归档，不推送微信"
         required: false
-        default: false
+        default: true
         type: boolean
       skip_llm:
         description: "跳过 Gemini 模型调用（仅生成本周胜率回溯对照表）"

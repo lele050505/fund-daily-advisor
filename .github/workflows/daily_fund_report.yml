@@ -1,11 +1,7 @@
 name: 每日支付宝基金投研推送
 
 on:
-  schedule:
-    # 节点 1：UTC 06:25 = 北京时间 14:25（盘中操作决策版，赶在 15:00 下单截止前）
-    - cron: "25 6 * * 1-5"
-    # 节点 2：UTC 13:00 = 北京时间 21:00（晚间净值复盘版，待当日官方确认净值公布后）
-    - cron: "0 13 * * 1-5"
+  # 已停用 GitHub 定时自动触发与微信推送，改为由本地 Antigravity Automation 驱动
   workflow_dispatch:
     inputs:
       mode:
@@ -18,9 +14,9 @@ on:
           - pre_close
           - post_close
       dry_run:
-        description: "仅试运行并生成归档，不推送企业微信"
+        description: "仅试运行并生成归档，不推送微信"
         required: false
-        default: false
+        default: true
         type: boolean
       skip_llm:
         description: "跳过 Gemini 模型调用（仅测试行情与持仓盈亏计算）"
