@@ -1,12 +1,12 @@
 {
-  "date": "2026-12-07",
-  "market_regime": "防守态",
-  "max_position_pct": 30,
-  "highest_alert_level": "ORANGE",
-  "urgent_actions_count": 0,
+  "date": "2026-12-08",
+  "market_regime": "轮动态",
+  "max_position_pct": 60,
+  "highest_alert_level": "GREEN",
+  "urgent_actions_count": 2,
   "top_buy_candidate": {
-    "name": "无",
-    "score": 0,
-    "win_probability": "0%"
+    "name": "红利低波ETF(512890)",
+    "score": 95,
+    "win_probability": "75%"
   }
 }

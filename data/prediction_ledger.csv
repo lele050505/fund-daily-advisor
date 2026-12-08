@@ -5,3 +5,4 @@ date,run_mode,market_regime,alert_level,signal_type,target_name,target_etf_code,
 2026-12-04,pre_close,防守态,GREEN,WAIT,无,510300,72,4.0800,-0.42,,观望合理,PENDING
 2026-12-07,post_close,触发新买入信号,GREEN,BUY,半导体ETF,512480,95,,,,待回填,PENDING
 2026-12-07,pre_close,防守态,ORANGE,ALERT,沪深300基准,510300,0,4.0630,,,待回填,PENDING
+2026-12-08,pre_close,轮动态,GREEN,BUY,红利低波ETF,512890,95,,,,待回填,PENDING
