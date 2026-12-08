@@ -330,3 +330,106 @@ def test_call_gemini_with_fallback_shared_by_evolution(monkeypatch):
     assert used_model == "gemini-3.5-flash-lite"
     assert text == "降级生成成功"
 
+
+def test_clause_scoped_polarity_and_negation_exemption():
+    """并列快讯不连坐误杀、澄清否定短语豁免、且“人力资源”不误匹配有色金属ETF。"""
+    from src.etf_benchmark import _classify_news_polarity, map_fund_to_benchmark_etf
+
+    # 1. 并列句：煤炭大跌不应误杀同条快讯中的半导体大涨
+    mixed = "今日煤炭板块大跌2%；半导体设备订单大涨超预期。"
+    assert _classify_news_polarity(mixed, hit_keywords=["半导体"]) == "POSITIVE_OR_NEUTRAL"
+
+    # 2. 澄清/否定豁免：“解除制裁”不应被当成负面利空
+    relief = "海外正式解除制裁，芯片供应链恢复正常。"
+    assert _classify_news_polarity(relief, hit_keywords=["芯片"]) == "POSITIVE_OR_NEUTRAL"
+
+    # 3. 泛词剔除：“人力资源”不应误映射到 512400 有色金属ETF
+    code, _ = map_fund_to_benchmark_etf("某人力资源服务主题混合")
+    assert code != "512400"
+
+
+def test_partial_7d_blocks_full_liquidation():
+    """PARTIAL_7D 仅部分份额满 7 天时，模型建议“全部清仓”必须触发硬编码拦截。"""
+    pos = PositionSummary(
+        fund_code="007301",
+        fund_name="国联安中证全指半导体ETF联接C",
+        fund_type="场外联接",
+        fund_company="国联安",
+        shares=2000.0,
+        cost_amount=2000.0,
+        avg_cost_nav=1.0,
+        latest_nav=1.0,
+        latest_nav_date="2026-12-08",
+        current_price=1.0,
+        price_source="最新确认净值",
+        estimate_pct=None,
+        market_value=2000.0,
+        pnl_amount=0.0,
+        pnl_pct=0.0,
+        min_hold_days=2,
+        max_hold_days=12,
+        free_redeem_ratio=40.0,
+        fee_guard_status="PARTIAL_7D",
+        unlock_date="2026-12-13",
+        penalty_fee_yuan=18.0,
+    )
+    report = PortfolioReport(
+        as_of_date="2026-12-08",
+        total_cost=2000.0,
+        total_market_value=2000.0,
+        total_pnl=0.0,
+        total_pnl_pct=0.0,
+        total_pending_amount=0.0,
+        positions=[pos],
+        summary_text="持仓",
+    )
+    bad_md = "| 国联安中证全指半导体ETF联接C(007301) | 2天 | +0.00 | 0% | 橙色 | 40% | 建议全部清仓 | 注意风险 |"
+    guarded = apply_fee_protection_guard(bad_md, report)
+    assert "拦截部分锁仓越界清仓" in guarded
+    assert "2026-12-13" in guarded
+
+
+def test_resolve_wait_target_code_maps_candidate_etf():
+    """WAIT 模式下若候选为“恒生科技ETF”，应反查映射为 513130 而非硬编码 510300。"""
+    from src.main import _resolve_wait_target_code
+
+    assert _resolve_wait_target_code("恒生科技ETF", None) == "513130"
+    assert _resolve_wait_target_code("黄金ETF", None) == "518880"
+    assert _resolve_wait_target_code("无", None) == "510300"
+
+
+def test_call_gemini_with_fallback_enforces_wall_budget_and_http_options(monkeypatch):
+    """验证客户端工厂接收到带 timeout 的 http_options，且超过总耗时预算时立即熔断。"""
+    from types import SimpleNamespace
+    import pytest
+    from src import gemini_advisor
+
+    captured_opts: list[object] = []
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            raise RuntimeError("503 UNAVAILABLE")
+
+    def spy_factory(*, api_key, http_options=None):
+        captured_opts.append(http_options)
+        return SimpleNamespace(models=FakeModels())
+
+    # 模拟时间瞬间超过 max_wall_seconds=10.0，验证快速抛出 TimeoutError
+    ticks = iter([0.0, 0.5, 15.0])
+    monkeypatch.setattr(gemini_advisor.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(gemini_advisor.time, "sleep", lambda _s: None)
+
+    with pytest.raises(TimeoutError):
+        gemini_advisor.call_gemini_with_fallback(
+            api_key="fake-key",
+            model="gemini-3.8-flash",
+            prompt="test",
+            system_instruction="sys",
+            client_factory=spy_factory,
+            max_wall_seconds=10.0,
+        )
+
+    assert len(captured_opts) == 1
+    assert getattr(captured_opts[0], "timeout", None) == gemini_advisor.REQUEST_TIMEOUT_MS
+
+

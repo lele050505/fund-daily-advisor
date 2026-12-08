@@ -48,7 +48,7 @@ def test_generate_daily_advice_retries_on_503(monkeypatch):
     )
 
     assert calls == ["gemini-3.8-flash", "gemini-3.8-flash"]
-    assert sleep_calls == [5]
+    assert sleep_calls == [3]
     assert "主模型重试成功报告" in result
     assert "自动切换至" not in result
     assert "当前为纯数据兜底报告" not in result
@@ -80,7 +80,7 @@ def test_generate_daily_advice_falls_back_to_backup_model(monkeypatch):
     )
 
     assert calls == ["gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
-    assert sleep_calls == [5]
+    assert sleep_calls == [3]
     assert "主模型 `gemini-3.8-flash` 临时高负载不可用，本次已自动切换至 `gemini-3.5-flash-lite` 生成" in result
     assert "备选模型生成成功" in result
     assert "当前为纯数据兜底报告" not in result

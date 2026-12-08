@@ -48,7 +48,7 @@ BENCHMARK_ETFS: tuple[BenchmarkETFSpec, ...] = (
     BenchmarkETFSpec("510880", "sh510880", "红利ETF", "行业/跨境/商品", ("红利", "高股息")),
     BenchmarkETFSpec("512010", "sh512010", "医药ETF", "行业/跨境/商品", ("医药", "医疗", "创新药", "生物")),
     BenchmarkETFSpec("512690", "sh512690", "酒ETF", "行业/跨境/商品", ("白酒", "中证酒", "酒", "食品饮料", "消费")),
-    BenchmarkETFSpec("512400", "sh512400", "有色金属ETF", "行业/跨境/商品", ("有色", "稀土", "铜", "铝", "锂矿", "资源")),
+    BenchmarkETFSpec("512400", "sh512400", "有色金属ETF", "行业/跨境/商品", ("有色", "稀土", "铜价", "铝价", "碳酸锂", "锂矿", "金属板块")),
     BenchmarkETFSpec("518880", "sh518880", "黄金ETF", "行业/跨境/商品", ("黄金", "金价")),
     BenchmarkETFSpec("513100", "sh513100", "纳指ETF", "行业/跨境/商品", ("纳指", "纳斯达克")),
     BenchmarkETFSpec("513500", "sh513500", "标普500ETF", "行业/跨境/商品", ("标普",)),
@@ -83,14 +83,15 @@ class BenchmarkETFMetric:
     expectation_gap_tag: str = "✅位置健康(具预期差)"
 
     def brief_str(self) -> str:
-        """生成简洁可读的一行资金面与预期差描述。"""
+        """生成简洁可读的一行资金面与预期差描述（含 5 日量比）。"""
         p1 = f"{self.pct_1d:+.2f}%" if self.pct_1d is not None else "N/A"
         p5 = f"{self.pct_5d:+.2f}%" if self.pct_5d is not None else "N/A"
         p20 = f"{self.pct_20d:+.2f}%" if self.pct_20d is not None else "N/A"
+        vr = f", 量比{self.volume_ratio:.2f}x" if self.volume_ratio is not None else ""
         return (
             f"{self.name}({self.code}): 近1日{self.net_inflow_1d_yi:+.2f}亿 / "
             f"近3日{self.net_inflow_3d_yi:+.2f}亿 / 近5日{self.net_inflow_5d_yi:+.2f}亿, "
-            f"涨跌(1日{p1}/5日{p5}/20日{p20}), 连续流入{self.consecutive_inflow_days}天 "
+            f"涨跌(1日{p1}/5日{p5}/20日{p20}{vr}), 连续流入{self.consecutive_inflow_days}天 "
             f"[{self.signal_tag} | {self.expectation_gap_tag}]"
         )
 
@@ -233,10 +234,27 @@ NEGATIVE_NEWS_KEYWORDS: tuple[str, ...] = (
 )
 
 
-def _classify_news_polarity(text: str) -> str:
-    """简易极性过滤：识别明确利空快讯，避免将监管打压或暴雷误判为正向催化。"""
-    if any(neg in text for neg in NEGATIVE_NEWS_KEYWORDS):
-        return "NEGATIVE"
+FALSE_POSITIVE_NEGATION_PATTERNS: tuple[str, ...] = (
+    "解除制裁", "取消加征关税", "未减持", "放弃减持", "辟谣", "未发现", "非重大利空",
+)
+
+
+def _classify_news_polarity(text: str, hit_keywords: list[str] | None = None) -> str:
+    """结合否定豁免与子句隔离过滤，减少并列快讯连坐误杀与澄清利好误判。"""
+    cleaned = str(text or "")
+    for ok_phrase in FALSE_POSITIVE_NEGATION_PATTERNS:
+        cleaned = cleaned.replace(ok_phrase, "")
+
+    clauses = [c.strip() for c in re.split(r"[。；;!！\n]+", cleaned) if c.strip()]
+    target_clauses = (
+        [c for c in clauses if any(_keyword_in_text(kw, c) for kw in hit_keywords)]
+        if hit_keywords
+        else clauses
+    ) or clauses
+
+    for clause in target_clauses:
+        if any(neg in clause for neg in NEGATIVE_NEWS_KEYWORDS):
+            return "NEGATIVE"
     return "POSITIVE_OR_NEUTRAL"
 
 
@@ -364,7 +382,7 @@ def evaluate_entry_signals(
                 title_txt = item.get("title") or blob[:60]
                 src_txt = item.get("source", "")
                 formatted = f"({src_txt}) {title_txt}" if src_txt else title_txt
-                if _classify_news_polarity(blob) == "NEGATIVE":
+                if _classify_news_polarity(blob, hit_keywords=hits) == "NEGATIVE":
                     negative_news.append(formatted)
                 else:
                     positive_news.append(formatted)

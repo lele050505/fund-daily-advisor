@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 MASTER_PROMPT_PATH = PROJECT_ROOT / "prompts" / "master_prompt.md"
 FALLBACK_MODELS: tuple[str, ...] = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
+REQUEST_TIMEOUT_MS = 45_000  # 单次请求硬超时 45 秒，防止 503 挂起数分钟错过交易窗口
 _TRANSIENT_OR_MODEL_ERROR_TOKENS: tuple[str, ...] = (
     "503",
     "unavailable",
@@ -73,6 +74,7 @@ SYSTEM_INSTRUCTION = """# Role
 ## Stage 5：中国公募基金交易与费率硬约束
 - **15:00 交易窗口**：盘中模式提示“今日 14:50 前下单按今晚净值确认”；盘后模式提示“作为明日盘中观察基准，明日 14:30 确认信号后再下单”。
 - **7 天 1.5% 惩罚性赎回费红线**：处于 `LOCKED_7D` 锁定期的持仓，禁止给出任何卖出/减仓/转出/落袋指令；若已到第 6 天且触发风险预警，仅允许提示“今日忍耐，待解禁日免除 1.5% 惩罚费后再操作”。
+- **分批锁定规范（PARTIAL_7D）**：若某持仓显示仅前 X% 份额满 7 天，卖出/转出比例严禁超过 X%，严禁建议全部清仓，剩余份额必须等待解禁日后再操作。
 - **基金转换与份额规范**：同基金公司调仓优先提示【基金转换】；波段持仓（<30天）优先选 **C 类份额**，长期底仓优先选 **A 类份额**。
 - **条件触发式表达**：严禁使用“必涨、必跌、一定涨、稳赚、铁定、放心满仓”等绝对化词汇，所有行动清单必须采用 `若 [盘面/资金触发条件] → 则 [具体动作与仓位]；否则 [观望/回撤防守]` 格式。
 """
@@ -137,7 +139,7 @@ def build_advisor_prompt(
 
 ### 2. 持仓盈亏全景与风险雷达处置表
 若当前为空仓，说明“当前为空仓状态，等待第 3 部分机会过滤”；否则严格用以下 Markdown 表格汇总每只持仓（数值严禁改动）：
-| 基金名称 | 持有天数 | 累计盈亏(元/%) | 最高回撤 | 风险等级 | 明日上涨概率 | 核心操作指令 | 费率与执行细节 |
+| 基金名称(6位代码) | 持有天数 | 累计盈亏(元/%) | 最高回撤 | 风险等级 | 明日上涨概率 | 核心操作指令 | 费率与执行细节 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 - 针对建议**加仓**的产品：必须附上一句 **🔵 蓝方反方风险与证伪条件**；
 - 针对触发**动态移动止盈**或建议**转出**的产品：写明具体比例、同公司基金转换目标或避开 7 天惩罚费的确切解禁日期。
@@ -218,7 +220,7 @@ def apply_fee_protection_guard(
 
     is_fallback = "当前为纯数据兜底报告" in report_md
     has_buy_or_add = bool(entry_gate and entry_gate.get("triggered")) or bool(
-        re.search(r"\|\s*加仓\s*\|", report_md)
+        re.search(r"(?<!禁止)(?<!严禁)(?<!不建议)(?<!不要)(?<!暂不)(?<!勿)(?<!切忌)(?<!勉强)(?:加仓|补仓|建仓)", report_md)
     )
     has_red_blue = any(kw in report_md for kw in ("蓝方", "反方", "反驳", "证伪", "核心风险点"))
     missing_red_blue = (not is_fallback) and has_buy_or_add and (not has_red_blue)
@@ -283,6 +285,18 @@ def apply_fee_protection_guard(
                 f"- `{pos.fund_name}({pos.fund_code})`：FIFO 仅前 **{pos.free_redeem_ratio:.0f}%** 份额已满 7 天可操作，"
                 f"其余未满 7 天份额 **{pos.unlock_date}** 解禁（强赎惩罚费约 **{pos.penalty_fee_yuan:.2f} 元**）。"
             )
+            partial_full_sell_pattern = re.compile(
+                r"(?<!禁止)(?<!不建议)(?<!不要)(?<!勿)(?:清仓|(?:全部|全额|悉数).{0,6}(?:转出|赎回|卖出|离场|撤离))"
+            )
+            for scope_text in report_md.splitlines() + prose_blocks:
+                if (pos.fund_code in scope_text or pos.fund_name[:6] in scope_text) and (
+                    partial_full_sell_pattern.search(scope_text) and "满7天" not in scope_text
+                ):
+                    violations.append(
+                        f"- ⛔ **拦截部分锁仓越界清仓**：`{pos.fund_name}({pos.fund_code})` 仅前 **{pos.free_redeem_ratio:.0f}%** "
+                        f"份额免惩罚费，禁止全部清仓！其余份额请待 **{pos.unlock_date}** 解禁后再转出。"
+                    )
+                    break
 
     block_lines = ["\n---", "### 🛡️ 系统硬编码风控守卫（Python 规则层强制核验）"]
     if entry_blocked:
@@ -345,6 +359,20 @@ def load_master_prompt() -> str:
     return SYSTEM_INSTRUCTION
 
 
+def _build_resilient_client(api_key: str, client_factory: Any | None = None) -> Any:
+    """构建带请求硬超时且关闭 SDK 隐式内部重试的 Gemini 客户端。"""
+    factory = client_factory or genai.Client
+    http_kwargs: dict[str, Any] = {"timeout": REQUEST_TIMEOUT_MS}
+    if hasattr(types, "HttpRetryOptions"):
+        http_kwargs["retry_options"] = types.HttpRetryOptions(attempts=1)
+    http_options = types.HttpOptions(**http_kwargs)
+    try:
+        return factory(api_key=api_key, http_options=http_options)
+    except TypeError:
+        # 兼容单元测试中仅接受 api_key 参数的轻量 Mock 工厂
+        return factory(api_key=api_key)
+
+
 def call_gemini_with_fallback(
     api_key: str,
     model: str,
@@ -352,19 +380,22 @@ def call_gemini_with_fallback(
     system_instruction: str,
     temperature: float = 0.35,
     client_factory: Any | None = None,
+    max_wall_seconds: float = 110.0,
 ) -> tuple[str, str]:
-    """统一封装 Gemini 调用：主模型遇 503/429 重试 1 次，失败后平滑降级至 FALLBACK_MODELS。
+    """统一封装 Gemini 调用：45s 单次超时 + 110s 总预算，遇 503/429 快速切换备选模型。
     返回 (response_text, actual_used_model)。
     """
-    factory = client_factory or genai.Client
     candidate_models = [model] + [m for m in FALLBACK_MODELS if m != model]
-    client = factory(api_key=api_key)
+    client = _build_resilient_client(api_key, client_factory=client_factory)
+    started_at = time.monotonic()
     last_exc: Exception | None = None
 
     for idx, candidate_model in enumerate(candidate_models):
-        # 仅主模型在遇到瞬时错误时等待 5 秒后重试 1 次，备选模型各尝试 1 次
+        # 仅主模型在遇到瞬时错误时等待 3 秒后重试 1 次，备选模型各尝试 1 次
         max_attempts = 2 if idx == 0 else 1
         for attempt in range(max_attempts):
+            if time.monotonic() - started_at > max_wall_seconds:
+                raise TimeoutError(f"Gemini 调用总耗时超过 {max_wall_seconds:.0f}s 预算，触发快速降级")
             try:
                 response = client.models.generate_content(
                     model=candidate_model,
@@ -383,10 +414,10 @@ def call_gemini_with_fallback(
                 if not _is_transient_or_model_error(exc):
                     raise
                 if idx == 0 and attempt + 1 < max_attempts:
-                    logger.warning("调用主模型 %s 遇到瞬时错误，5 秒后重试: %s", candidate_model, exc)
-                    time.sleep(5)
+                    logger.warning("调用主模型 %s 遇到瞬时错误，3 秒后重试: %s", candidate_model, exc)
+                    time.sleep(3)
                 else:
-                    logger.warning("调用模型 %s 失败，尝试切换备选模型: %s", candidate_model, exc)
+                    logger.warning("调用模型 %s 失败，立即切换备选模型: %s", candidate_model, exc)
 
     assert last_exc is not None
     raise last_exc

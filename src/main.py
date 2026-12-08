@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from src.config import load_config
-from src.etf_benchmark import evaluate_entry_signals
+from src.etf_benchmark import evaluate_entry_signals, map_fund_to_benchmark_etf
 from src.gemini_advisor import enforce_python_alert_floor, generate_daily_advice, parse_report_json
 from src.global_news import collect_global_news
 from src.market_flow import collect_market_flow, compute_data_health
@@ -91,6 +91,19 @@ def append_decision_history(history_path: Path, record: dict[str, Any]) -> None:
     history_path.parent.mkdir(parents=True, exist_ok=True)
     with history_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def _resolve_wait_target_code(candidate_name: str, benchmark_etf: dict[str, Any] | None) -> str:
+    """根据候选名称从标杆池或关键词映射中反查真实 ETF 代码，无法识别时再回退 510300。"""
+    name = (candidate_name or "").strip()
+    if not name or name == "无":
+        return "510300"
+    by_code = (benchmark_etf or {}).get("by_code") or {}
+    for code, metric in by_code.items():
+        if metric.name in name or name in metric.name:
+            return code
+    mapped_code, _ = map_fund_to_benchmark_etf(name)
+    return mapped_code
 
 
 def save_report(reports_dir: Path, report_date: date, content: str, run_mode: str = "pre_close") -> Path:
@@ -221,7 +234,7 @@ def run_pipeline(
         sig_type = "WAIT"
         cand = (parsed_state or {}).get("top_buy_candidate") or {}
         target_name = str(cand.get("name") or "无")
-        target_code = "510300"
+        target_code = _resolve_wait_target_code(target_name, market_data.get("benchmark_etf"))
         score_val = int(entry_gate.get("top_score") or 0)
 
     record_prediction(
